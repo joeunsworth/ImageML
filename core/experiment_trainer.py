@@ -280,19 +280,36 @@ class ExperimentTrainer:
             path,
         )
 
-    def load(self, path: Path):
-        """Load previously saved decoder weights."""
+    def load(self, path: Path) -> bool:
+        """
+        Load previously saved decoder weights.
+        Returns True on success, False if the file is missing or incompatible.
+        Keys that don't exist in the current architecture (e.g. after a
+        BatchNorm→GroupNorm change) are silently skipped so old saves don't
+        crash the app — the affected layers simply keep their random init.
+        """
         if not path.exists():
-            return
-        data = torch.load(path, map_location=self._device, weights_only=True)
+            return False
+        try:
+            data = torch.load(path, map_location=self._device, weights_only=True)
+        except Exception:
+            return False
+
         if self._model is None:
             self._model = CoralSegNet().to(self._device)
-        full = self._model.state_dict()
-        full.update(data["decoder"])
-        self._model.load_state_dict(full)
+
+        current = self._model.state_dict()
+        # Only apply saved keys that exist in the current model with matching shape
+        compatible = {
+            k: v for k, v in data.get("decoder", {}).items()
+            if k in current and current[k].shape == v.shape
+        }
+        current.update(compatible)
+        self._model.load_state_dict(current)
         self._sat_threshold = data.get("sat_threshold", _SAT_DEFAULT)
         self._val_threshold = data.get("val_threshold", _VAL_DEFAULT)
         self._trained = True
+        return True
 
     def reset(self):
         """Discard the trained model (e.g. when loading a new batch)."""

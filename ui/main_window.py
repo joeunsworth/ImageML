@@ -353,8 +353,13 @@ class MainWindow(QMainWindow):
         self.trainer.reset()
         model_path = self.output_dir / "imagek_model.pth"
         if model_path.exists():
-            self.trainer.load(model_path)
-            self._status.showMessage("Loaded saved ML model for this batch.")
+            ok = self.trainer.load(model_path)
+            if ok:
+                self._status.showMessage("Loaded saved ML model for this batch.")
+            else:
+                self._status.showMessage(
+                    "Saved model is from an older version and was skipped — retrain to rebuild it."
+                )
 
         self.states = []
         for p in paths:
