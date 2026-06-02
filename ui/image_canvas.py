@@ -1,0 +1,606 @@
+import math
+import numpy as np
+import cv2
+
+from PyQt6.QtWidgets import QGraphicsView, QGraphicsScene, QGraphicsPixmapItem, QGraphicsEllipseItem
+from PyQt6.QtCore import Qt, QPointF, pyqtSignal, QRectF, QEvent
+from PyQt6.QtGui import QPixmap, QImage, QColor, QPen, QBrush, QPainter, QCursor
+
+# Tool mode constants
+TOOL_NONE = "none"
+TOOL_SAM_POS = "sam_pos"
+TOOL_SAM_NEG = "sam_neg"
+TOOL_BRUSH_ADD = "brush_add"
+TOOL_BRUSH_ERASE = "brush_erase"
+TOOL_BRUSH_DEAD = "brush_dead"
+TOOL_BRUSH_ALIVE = "brush_alive"
+
+_BRUSH_TOOLS = {TOOL_BRUSH_ADD, TOOL_BRUSH_ERASE, TOOL_BRUSH_DEAD, TOOL_BRUSH_ALIVE}
+
+HANDLE_RADIUS = 14
+HANDLE_HIT_RADIUS = 24
+
+# Keyboard shortcuts: key → tool constant
+_KEY_TOOLS = {
+    Qt.Key.Key_W: TOOL_SAM_POS,
+    Qt.Key.Key_A: TOOL_SAM_NEG,
+    Qt.Key.Key_S: TOOL_BRUSH_ADD,
+    Qt.Key.Key_D: TOOL_BRUSH_ERASE,
+    Qt.Key.Key_E: TOOL_BRUSH_DEAD,
+    Qt.Key.Key_R: TOOL_BRUSH_ALIVE,
+}
+
+
+class ImageCanvas(QGraphicsView):
+    scale_changed        = pyqtSignal(float, float, float)  # cx, cy, radius (image coords)
+    mask_changed         = pyqtSignal()                     # mask painted (on mouse release)
+    painting_started     = pyqtSignal()                     # brush first touched (for undo)
+    handle_drag_started  = pyqtSignal()                     # scale-ring handle pressed (for undo)
+    sam_point_added      = pyqtSignal(int, int, int)        # x, y, label
+    zoom_changed         = pyqtSignal(float)                # zoom % of fit-to-view
+    tool_requested       = pyqtSignal(str)                  # keyboard shortcut requested tool change
+    brush_size_changed   = pyqtSignal(int)                  # [ / ] adjusted brush size
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._scene = QGraphicsScene(self)
+        self.setScene(self._scene)
+
+        self.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.setDragMode(QGraphicsView.DragMode.NoDrag)
+        # AnchorUnderMouse for scroll-wheel zoom; overridden temporarily for programmatic zoom
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.setBackgroundBrush(QBrush(QColor(40, 40, 40)))
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.grabGesture(Qt.GestureType.PinchGesture)
+
+        # Scene items
+        self._bg_item:          QGraphicsPixmapItem | None = None
+        self._mask_item:        QGraphicsPixmapItem | None = None
+        self._scale_circle_item:QGraphicsEllipseItem | None = None
+        self._handle_center:    QGraphicsEllipseItem | None = None
+        self._handle_edge_r:    QGraphicsEllipseItem | None = None
+        self._handle_edge_l:    QGraphicsEllipseItem | None = None
+        self._brush_cursor:     QGraphicsEllipseItem | None = None
+        self._sam_point_items:  list[QGraphicsEllipseItem] = []
+
+        # Image & mask data
+        self._image_bgr:       np.ndarray | None = None
+        self._img_h = 0
+        self._img_w = 0
+        self._mask_footprint:  np.ndarray | None = None
+        self._mask_dead:       np.ndarray | None = None
+        self._overlay_visible  = True
+
+        # Scale circle state (image pixel coords)
+        self._scale_cx = 0.0
+        self._scale_cy = 0.0
+        self._scale_r  = 0.0
+
+        # Tool state
+        self._tool       = TOOL_NONE
+        self._brush_size = 30
+
+        # Edge-handle angles (radians, measured from centre of scale circle)
+        self._edge_r_angle = 0.0         # starts at 3 o'clock
+        self._edge_l_angle = math.pi     # starts at 9 o'clock
+
+        # Interaction state
+        self._painting        = False
+        self._last_paint_pos: tuple[int, int] | None = None
+        self._panning         = False
+        self._pan_start       = None
+        self._space_held      = False
+        self._dragging_handle:  str | None = None
+        self._drag_offset       = QPointF(0, 0)
+        self._drag_anchor_pt    = QPointF(0, 0)   # fixed scene pos of opposite edge handle
+
+        # Zoom tracking
+        self._fit_scale = 1.0
+
+        # Overlay state before space-bar peek
+        self._overlay_before_space = True
+
+    # ── Public interface ───────────────────────────────────────────────
+
+    def load_image(self, image_bgr: np.ndarray):
+        self._image_bgr = image_bgr
+        self._img_h, self._img_w = image_bgr.shape[:2]
+        self._mask_footprint = None
+        self._mask_dead      = None
+        self._dragging_handle = None
+        self._painting        = False
+
+        self._scene.clear()
+        self._sam_point_items.clear()
+        self._brush_cursor = None   # cleared by scene.clear(); rebuilt below
+
+        # Background
+        self._bg_item = self._scene.addPixmap(self._bgr_to_pixmap(image_bgr))
+        self._bg_item.setZValue(0)
+
+        # Mask overlay
+        blank = QPixmap(self._img_w, self._img_h)
+        blank.fill(QColor(0, 0, 0, 0))
+        self._mask_item = self._scene.addPixmap(blank)
+        self._mask_item.setZValue(5)
+        self._mask_item.setVisible(self._overlay_visible)
+
+        # Scale circle
+        self._scale_circle_item = QGraphicsEllipseItem()
+        self._scale_circle_item.setZValue(15)
+        pen = QPen(QColor(0, 220, 255), 3)
+        pen.setCosmetic(True)
+        self._scale_circle_item.setPen(pen)
+        self._scale_circle_item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+        self._scene.addItem(self._scale_circle_item)
+
+        # Handles
+        pen2 = QPen(QColor(0, 0, 0), 1.5)
+        pen2.setCosmetic(True)
+        r = HANDLE_RADIUS
+
+        self._handle_center = QGraphicsEllipseItem(-r, -r, r*2, r*2)
+        self._handle_center.setZValue(20)
+        self._handle_center.setBrush(QBrush(QColor(255, 220, 0)))
+        self._handle_center.setPen(pen2)
+        self._scene.addItem(self._handle_center)
+
+        for attr in ("_handle_edge_r", "_handle_edge_l"):
+            h = QGraphicsEllipseItem(-r, -r, r*2, r*2)
+            h.setZValue(20)
+            h.setBrush(QBrush(QColor(255, 140, 0)))
+            h.setPen(pen2)
+            self._scene.addItem(h)
+            setattr(self, attr, h)
+
+        # Brush cursor circle (always present but hidden until needed)
+        self._brush_cursor = QGraphicsEllipseItem()
+        self._brush_cursor.setZValue(50)
+        cur_pen = QPen(QColor(255, 255, 255))
+        cur_pen.setStyle(Qt.PenStyle.DashLine)
+        cur_pen.setCosmetic(True)
+        self._brush_cursor.setPen(cur_pen)
+        self._brush_cursor.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+        self._brush_cursor.setVisible(False)
+        self._scene.addItem(self._brush_cursor)
+
+        self._scene.setSceneRect(0, 0, self._img_w, self._img_h)
+        self._scale_cx = self._img_w / 2
+        self._scale_cy = self._img_h / 2
+        self._scale_r  = min(self._img_w, self._img_h) * 0.3
+        self.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+        self._fit_scale = self.transform().m11()
+        self._update_scale_visual()
+        self._emit_zoom()
+
+    def set_scale_circle(self, cx: float, cy: float, r: float):
+        self._scale_cx     = cx
+        self._scale_cy     = cy
+        self._scale_r      = max(r, 10.0)
+        self._edge_r_angle = 0.0
+        self._edge_l_angle = math.pi
+        self._update_scale_visual()
+
+    def get_scale_circle(self) -> tuple[float, float, float]:
+        return self._scale_cx, self._scale_cy, self._scale_r
+
+    def set_mask(self, footprint: np.ndarray | None, dead: np.ndarray | None):
+        self._mask_footprint = footprint.astype(bool) if footprint is not None else None
+        self._mask_dead      = dead.astype(bool)      if dead      is not None else None
+        self._redraw_mask_overlay()
+
+    def get_mask(self) -> tuple[np.ndarray | None, np.ndarray | None]:
+        return self._mask_footprint, self._mask_dead
+
+    def clear_mask(self):
+        self._mask_footprint = None
+        self._mask_dead      = None
+        self._redraw_mask_overlay()
+
+    def set_tool(self, tool: str):
+        self._tool = tool
+        if tool in _BRUSH_TOOLS:
+            self.setCursor(QCursor(Qt.CursorShape.BlankCursor))
+        elif tool in (TOOL_SAM_POS, TOOL_SAM_NEG):
+            self.setCursor(QCursor(Qt.CursorShape.CrossCursor))
+            if self._brush_cursor:
+                self._brush_cursor.setVisible(False)
+        else:
+            self.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
+            if self._brush_cursor:
+                self._brush_cursor.setVisible(False)
+
+    def set_brush_size(self, size: int):
+        self._brush_size = max(1, size)
+
+    def set_overlay_visible(self, visible: bool):
+        self._overlay_visible = visible
+        if self._mask_item:
+            self._mask_item.setVisible(visible)
+
+    def add_sam_point_visual(self, x: int, y: int, label: int):
+        color = QColor(0, 200, 0) if label == 1 else QColor(200, 0, 0)
+        s = 10
+        item = QGraphicsEllipseItem(x - s/2, y - s/2, s, s)
+        item.setZValue(25)
+        item.setBrush(QBrush(color))
+        pen = QPen(QColor(255, 255, 255), 1.5)
+        pen.setCosmetic(True)
+        item.setPen(pen)
+        self._scene.addItem(item)
+        self._sam_point_items.append(item)
+
+    def clear_sam_points(self):
+        for item in self._sam_point_items:
+            self._scene.removeItem(item)
+        self._sam_point_items.clear()
+
+    def update_scale_label(self, diameter_mm: float):
+        pass  # reserved
+
+    # ── Zoom ──────────────────────────────────────────────────────────
+
+    def get_zoom(self) -> float:
+        if self._fit_scale <= 0:
+            return 100.0
+        return self.transform().m11() / self._fit_scale * 100.0
+
+    def set_zoom(self, pct: float):
+        """Programmatic zoom — keeps the current viewport centre fixed in scene space."""
+        if self._fit_scale <= 0 or self._img_w == 0:
+            return
+        target  = self._fit_scale * pct / 100.0
+        current = self.transform().m11()
+        if current <= 0:
+            return
+
+        # 1. Remember which scene point is currently at the viewport centre.
+        scene_center = self.mapToScene(self.viewport().rect().center())
+
+        # 2. Scale with no automatic anchor so Qt doesn't interfere.
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
+        self.scale(target / current, target / current)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+
+        # 3. Scroll so that saved scene point is back at the viewport centre.
+        self.centerOn(scene_center)
+
+        self._emit_zoom()
+
+    def fit_view(self):
+        if self._img_w > 0:
+            self.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+            self._fit_scale = self.transform().m11()
+            self._emit_zoom()
+
+    def _emit_zoom(self):
+        self.zoom_changed.emit(self.get_zoom())
+
+    # ── Handle hit testing ────────────────────────────────────────────
+
+    def _hit_handle(self, scene_pos: QPointF) -> str | None:
+        if self._handle_center is None:
+            return None
+        view_scale = self.transform().m11()
+        hit_r = HANDLE_HIT_RADIUS / view_scale if view_scale > 0 else HANDLE_HIT_RADIUS
+
+        def dist(item):
+            p = item.pos()
+            return math.hypot(scene_pos.x() - p.x(), scene_pos.y() - p.y())
+
+        if dist(self._handle_center) <= hit_r:
+            return "center"
+        if self._handle_edge_r and dist(self._handle_edge_r) <= hit_r:
+            return "edge_r"
+        if self._handle_edge_l and dist(self._handle_edge_l) <= hit_r:
+            return "edge_l"
+        return None
+
+    # ── Visual updates ────────────────────────────────────────────────
+
+    def _update_scale_visual(self):
+        if self._scale_circle_item is None:
+            return
+        r = self._scale_r
+        self._scale_circle_item.setRect(
+            QRectF(self._scale_cx - r, self._scale_cy - r, r*2, r*2)
+        )
+        if self._handle_center:
+            self._handle_center.setPos(self._scale_cx, self._scale_cy)
+        if self._handle_edge_r:
+            self._handle_edge_r.setPos(
+                self._scale_cx + self._scale_r * math.cos(self._edge_r_angle),
+                self._scale_cy + self._scale_r * math.sin(self._edge_r_angle),
+            )
+        if self._handle_edge_l:
+            self._handle_edge_l.setPos(
+                self._scale_cx + self._scale_r * math.cos(self._edge_l_angle),
+                self._scale_cy + self._scale_r * math.sin(self._edge_l_angle),
+            )
+
+    def _redraw_mask_overlay(self):
+        if self._mask_item is None:
+            return
+        if self._mask_footprint is None:
+            blank = QPixmap(max(1, self._img_w), max(1, self._img_h))
+            blank.fill(QColor(0, 0, 0, 0))
+            self._mask_item.setPixmap(blank)
+            return
+
+        rgba = np.zeros((self._img_h, self._img_w, 4), dtype=np.uint8)
+        alive = self._mask_footprint.copy()
+        if self._mask_dead is not None:
+            dead  = self._mask_footprint & self._mask_dead
+            alive = self._mask_footprint & ~self._mask_dead
+            rgba[dead]  = [200, 0, 0, 110]
+        rgba[alive] = [0, 200, 0, 110]
+
+        qimg = QImage(rgba.data, self._img_w, self._img_h,
+                      self._img_w * 4, QImage.Format.Format_RGBA8888)
+        self._mask_item.setPixmap(QPixmap.fromImage(qimg))
+        self._mask_item.setVisible(self._overlay_visible)
+
+    def _update_brush_cursor(self, scene_pos: QPointF):
+        if self._brush_cursor is None or self._tool not in _BRUSH_TOOLS:
+            return
+        r = self._brush_size
+        self._brush_cursor.setRect(scene_pos.x() - r, scene_pos.y() - r, r*2, r*2)
+        self._brush_cursor.setVisible(True)
+
+    # ── Key events ────────────────────────────────────────────────────
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self._space_held = True
+            # Peek at the raw image while panning: hide overlay until Space released
+            self._overlay_before_space = self._overlay_visible
+            self.set_overlay_visible(False)
+            self.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
+        elif not event.isAutoRepeat():
+            if key in _KEY_TOOLS:
+                self.tool_requested.emit(_KEY_TOOLS[key])
+            elif key == Qt.Key.Key_BracketLeft:
+                new_size = max(2, self._brush_size - 5)
+                self._brush_size = new_size
+                self.brush_size_changed.emit(new_size)
+            elif key == Qt.Key.Key_BracketRight:
+                new_size = min(200, self._brush_size + 5)
+                self._brush_size = new_size
+                self.brush_size_changed.emit(new_size)
+            elif key == Qt.Key.Key_F:
+                self.fit_view()
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self._space_held = False
+            # Restore overlay to whatever it was before the Space peek
+            self.set_overlay_visible(self._overlay_before_space)
+            if not self._panning:
+                self._restore_cursor()
+        super().keyReleaseEvent(event)
+
+    def _restore_cursor(self):
+        if self._tool in _BRUSH_TOOLS:
+            self.setCursor(QCursor(Qt.CursorShape.BlankCursor))
+        elif self._tool in (TOOL_SAM_POS, TOOL_SAM_NEG):
+            self.setCursor(QCursor(Qt.CursorShape.CrossCursor))
+        else:
+            self.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
+
+    # ── Qt events ─────────────────────────────────────────────────────
+
+    def event(self, event):
+        if event.type() == QEvent.Type.Gesture:
+            pinch = event.gesture(Qt.GestureType.PinchGesture)
+            if pinch is not None:
+                factor = pinch.scaleFactor()
+                if factor and abs(factor - 1.0) > 0.0005:
+                    # Reuse set_zoom (known-good for slider) so both code paths
+                    # share the same NoAnchor + centerOn logic.
+                    self.set_zoom(self.get_zoom() * factor)
+            event.accept()
+            return True
+        return super().event(event)
+
+    def wheelEvent(self, event):
+        # Zoom under the cursor: snapshot the scene point under the mouse,
+        # scale with NoAnchor, then re-centre on that point.
+        factor = 1.15 if event.angleDelta().y() > 0 else 1.0 / 1.15
+        scene_pt = self.mapToScene(event.position().toPoint())
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
+        self.scale(factor, factor)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        # Adjust scroll so the hovered scene point stays under the cursor
+        new_vp = self.mapFromScene(scene_pt)
+        delta  = event.position().toPoint() - new_vp
+        self.horizontalScrollBar().setValue(
+            self.horizontalScrollBar().value() - delta.x()
+        )
+        self.verticalScrollBar().setValue(
+            self.verticalScrollBar().value() - delta.y()
+        )
+        self._emit_zoom()
+
+    def leaveEvent(self, event):
+        if self._brush_cursor:
+            self._brush_cursor.setVisible(False)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        btn     = event.button()
+        is_left = btn == Qt.MouseButton.LeftButton
+
+        if btn == Qt.MouseButton.MiddleButton or (is_left and self._space_held):
+            self._panning   = True
+            self._pan_start = event.position().toPoint()
+            self.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
+            return
+
+        if not is_left:
+            return
+
+        scene_pos = self.mapToScene(event.position().toPoint())
+
+        # Scale handle
+        hit = self._hit_handle(scene_pos)
+        if hit is not None:
+            self.handle_drag_started.emit()   # snapshot state before the drag for undo
+            self._dragging_handle = hit
+            if hit == "center":
+                self._drag_offset = scene_pos - self._handle_center.pos()
+            elif hit == "edge_r":
+                # Anchor = current scene position of the LEFT handle (stays fixed)
+                self._drag_anchor_pt = QPointF(self._handle_edge_l.pos())
+                self._drag_offset    = QPointF(0, 0)
+            else:  # edge_l
+                # Anchor = current scene position of the RIGHT handle (stays fixed)
+                self._drag_anchor_pt = QPointF(self._handle_edge_r.pos())
+                self._drag_offset    = QPointF(0, 0)
+            self.setCursor(QCursor(Qt.CursorShape.SizeAllCursor))
+            return
+
+        # SAM points
+        if self._tool in (TOOL_SAM_POS, TOOL_SAM_NEG):
+            ix, iy = int(scene_pos.x()), int(scene_pos.y())
+            label  = 1 if self._tool == TOOL_SAM_POS else 0
+            self.add_sam_point_visual(ix, iy, label)
+            self.sam_point_added.emit(ix, iy, label)
+            return
+
+        # Brush — emit painting_started once per press (for undo)
+        if self._tool in _BRUSH_TOOLS:
+            self.painting_started.emit()
+            self._painting       = True
+            ix, iy               = int(scene_pos.x()), int(scene_pos.y())
+            self._last_paint_pos = (ix, iy)
+            self._apply_brush(ix, iy)
+            self._update_brush_cursor(scene_pos)
+            return
+
+    def mouseMoveEvent(self, event):
+        scene_pos = self.mapToScene(event.position().toPoint())
+
+        if self._panning and self._pan_start is not None:
+            delta = event.position().toPoint() - self._pan_start
+            self._pan_start = event.position().toPoint()
+            self.horizontalScrollBar().setValue(
+                self.horizontalScrollBar().value() - delta.x()
+            )
+            self.verticalScrollBar().setValue(
+                self.verticalScrollBar().value() - delta.y()
+            )
+            return
+
+        if self._dragging_handle is not None:
+            if self._dragging_handle == "center":
+                target = scene_pos - self._drag_offset
+                self._scale_cx = target.x()
+                self._scale_cy = target.y()
+            else:
+                # Anchored-opposite resize: the opposing handle's scene position
+                # is fixed; the dragged handle follows the cursor; the centre
+                # is the midpoint and the radius is half the span.
+                ax = self._drag_anchor_pt.x()
+                ay = self._drag_anchor_pt.y()
+                mx = scene_pos.x()
+                my = scene_pos.y()
+                self._scale_cx = (ax + mx) / 2.0
+                self._scale_cy = (ay + my) / 2.0
+                self._scale_r  = max(10.0, math.hypot(mx - ax, my - ay) / 2.0)
+                # Update both angles relative to the new centre
+                if self._dragging_handle == "edge_r":
+                    self._edge_r_angle = math.atan2(my - self._scale_cy, mx - self._scale_cx)
+                    self._edge_l_angle = math.atan2(ay - self._scale_cy, ax - self._scale_cx)
+                else:
+                    self._edge_l_angle = math.atan2(my - self._scale_cy, mx - self._scale_cx)
+                    self._edge_r_angle = math.atan2(ay - self._scale_cy, ax - self._scale_cx)
+            self._update_scale_visual()
+            self.scale_changed.emit(self._scale_cx, self._scale_cy, self._scale_r)
+            return
+
+        # Brush cursor always tracks mouse when a brush tool is active
+        if self._tool in _BRUSH_TOOLS:
+            self._update_brush_cursor(scene_pos)
+
+        if self._painting:
+            ix, iy = int(scene_pos.x()), int(scene_pos.y())
+            if (ix, iy) != self._last_paint_pos:
+                self._apply_brush(ix, iy)
+                self._last_paint_pos = (ix, iy)
+
+    def mouseReleaseEvent(self, event):
+        if self._panning:
+            self._panning   = False
+            self._pan_start = None
+            if not self._space_held:
+                self._restore_cursor()
+            else:
+                self.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
+            return
+
+        if self._dragging_handle is not None:
+            self._dragging_handle = None
+            self._restore_cursor()
+            return
+
+        if self._painting:
+            self._painting       = False
+            self._last_paint_pos = None
+            self.mask_changed.emit()
+            return
+
+    # ── Brush painting ────────────────────────────────────────────────
+
+    def _apply_brush(self, cx: int, cy: int):
+        if self._image_bgr is None:
+            return
+        h, w = self._img_h, self._img_w
+        r    = self._brush_size
+        y0, y1 = max(0, cy - r), min(h, cy + r + 1)
+        x0, x1 = max(0, cx - r), min(w, cx + r + 1)
+        if y0 >= y1 or x0 >= x1:
+            return
+        yy, xx = np.ogrid[y0:y1, x0:x1]
+        circle  = (xx - cx)**2 + (yy - cy)**2 <= r**2
+
+        if self._tool == TOOL_BRUSH_ADD:
+            if self._mask_footprint is None:
+                self._mask_footprint = np.zeros((h, w), dtype=bool)
+            if self._mask_dead is None:
+                self._mask_dead = np.zeros((h, w), dtype=bool)
+            self._mask_footprint[y0:y1, x0:x1][circle] = True
+
+        elif self._tool == TOOL_BRUSH_ERASE:
+            if self._mask_footprint is None:
+                return
+            self._mask_footprint[y0:y1, x0:x1][circle] = False
+            if self._mask_dead is not None:
+                self._mask_dead[y0:y1, x0:x1][circle] = False
+
+        elif self._tool == TOOL_BRUSH_DEAD:
+            if self._mask_footprint is None:
+                return
+            if self._mask_dead is None:
+                self._mask_dead = np.zeros((h, w), dtype=bool)
+            fp = self._mask_footprint[y0:y1, x0:x1]
+            self._mask_dead[y0:y1, x0:x1][circle & fp] = True
+
+        elif self._tool == TOOL_BRUSH_ALIVE:
+            if self._mask_dead is None:
+                return
+            self._mask_dead[y0:y1, x0:x1][circle] = False
+
+        self._redraw_mask_overlay()
+
+    # ── Helpers ───────────────────────────────────────────────────────
+
+    @staticmethod
+    def _bgr_to_pixmap(image_bgr: np.ndarray) -> QPixmap:
+        rgb  = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        h, w, ch = rgb.shape
+        qimg = QImage(rgb.data, w, h, w * ch, QImage.Format.Format_RGB888)
+        return QPixmap.fromImage(qimg)

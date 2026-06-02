@@ -1,0 +1,18 @@
+# Coral Image Analyzer dependencies
+#
+# INSTALL ORDER:
+# 1. Install PyTorch (CPU-only, smaller download):
+#    pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+#
+# 2. Install the rest:
+#    pip install -r requirements.txt
+
+PyQt6>=6.4.0
+opencv-python>=4.8.0
+numpy>=1.24.0
+pandas>=2.0.0
+Pillow>=10.0.0
+scipy>=1.10.0
+requests>=2.28.0
+segment-anything>=1.0
+torchvision>=0.15.0
