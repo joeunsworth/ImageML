@@ -139,8 +139,17 @@ class CoralSegNet(nn.Module):
 
     # ── Inference ─────────────────────────────────────────────────────
 
-    def predict_mask(self, image_bgr: np.ndarray, threshold: float = 0.5) -> np.ndarray:
-        """Return a binary uint8 mask (0 / 255) the same size as image_bgr."""
+    def predict_mask(self, image_bgr: np.ndarray, threshold: float = 0.60) -> np.ndarray:
+        """
+        Return a binary uint8 mask (0 / 255) the same size as image_bgr.
+
+        Post-processing applied after thresholding:
+          1. Morphological opening  — removes thin false-positive protrusions
+             at shadow boundaries adjacent to the coral colony.
+          2. Largest connected component — discards isolated blobs that are
+             clearly not the main coral colony.
+          3. Morphological closing  — fills small holes inside the mask.
+        """
         device = next(self.head.parameters()).device
         h, w   = image_bgr.shape[:2]
 
@@ -151,7 +160,28 @@ class CoralSegNet(nn.Module):
 
         prob = torch.sigmoid(logits)[0, 0].cpu().numpy()
         prob = cv2.resize(prob, (w, h), interpolation=cv2.INTER_LINEAR)
-        return (prob > threshold).astype(np.uint8) * 255
+        mask = (prob > threshold).astype(np.uint8)
+
+        if not mask.any():
+            return mask * 255
+
+        # Kernel: ~0.8 % of the shorter image dimension, always odd
+        k = max(5, int(min(h, w) * 0.008) | 1)
+        el = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+
+        # 1. Opening: erode then dilate — removes thin shadow protrusions
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, el)
+
+        # 2. Largest connected component only
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+        if num_labels > 1:
+            largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+            mask = (labels == largest).astype(np.uint8)
+
+        # 3. Closing: dilate then erode — fills small holes in the coral mask
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, el)
+
+        return mask * 255
 
 
 # ── Preprocessing helpers ──────────────────────────────────────────────────

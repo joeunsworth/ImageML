@@ -71,14 +71,36 @@ def auto_classify_mortality(
 ) -> np.ndarray:
     """
     Within the coral footprint, flag white/bleached pixels as dead.
-    Low saturation + high value = recently bleached skeleton.
+
+    Criteria (all three must be true):
+      1. Low saturation  — bleached skeleton has little colour
+      2. High brightness — bleached skeleton reflects a lot of light
+      3. Low local texture — bleached skeleton is smoothly uniform;
+         shaded live coral retains visible polyp structure even when
+         it looks desaturated, so texture discriminates the two cases.
+
     Returns a boolean dead mask.
     """
     hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
     s = hsv[:, :, 1]
     v = hsv[:, :, 2]
     white = (s < sat_threshold) & (v > val_threshold)
-    return footprint & white
+
+    # Local texture: standard deviation in a small neighbourhood.
+    # Kernel size ~2.5 % of the shorter image dimension, always odd.
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    h, w = gray.shape
+    k = max(7, int(min(h, w) * 0.025) | 1)
+    blur      = cv2.blur(gray,        (k, k))
+    sq_blur   = cv2.blur(gray * gray, (k, k))
+    local_std = np.sqrt(np.maximum(0.0, sq_blur - blur * blur))
+
+    # Threshold at 6 % of the 8-bit range (≈ 15 pixel-value units).
+    # Bleached coral is nearly uniform white → local_std well below this.
+    # Shaded live coral has visible structure → local_std above this.
+    low_texture = local_std < (0.06 * 255.0)
+
+    return footprint & white & low_texture
 
 
 def render_annotation(state: ImageState, overlay_alpha: float = 0.40) -> np.ndarray:
