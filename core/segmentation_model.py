@@ -65,13 +65,17 @@ class _DecoderBlock(nn.Module):
 
     def __init__(self, in_ch: int, skip_ch: int, out_ch: int):
         super().__init__()
+        # GroupNorm instead of BatchNorm2d: no running-stat inplace updates,
+        # which avoids a PyTorch MPS autograd bug that crashes backward().
+        # Also works better than BatchNorm with the small batch sizes used here.
+        num_groups = max(1, out_ch // 8)
         self.up   = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)
         self.conv = nn.Sequential(
             nn.Conv2d(in_ch + skip_ch, out_ch, 3, padding=1, bias=False),
-            nn.BatchNorm2d(out_ch),
+            nn.GroupNorm(num_groups, out_ch),
             nn.ReLU(),
             nn.Conv2d(out_ch, out_ch, 3, padding=1, bias=False),
-            nn.BatchNorm2d(out_ch),
+            nn.GroupNorm(num_groups, out_ch),
             nn.ReLU(),
         )
 
