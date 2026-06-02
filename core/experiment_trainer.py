@@ -229,8 +229,13 @@ class ExperimentTrainer:
         dataset    = _CoralDataset(valid, augment=True)
         loader     = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=0)
         trainable  = [p for p in self._model.parameters() if p.requires_grad]
-        optimizer  = torch.optim.Adam(trainable, lr=LR)
+        # foreach=False: use scalar (non-grouped) inplace updates.
+        # Grouped updates on MPS dispatch asynchronously and can modify a weight
+        # between a forward pass recording its version and the backward pass
+        # checking it, causing a version-counter mismatch crash.
+        optimizer  = torch.optim.Adam(trainable, lr=LR, foreach=False)
         scheduler  = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=n_epochs)
+        on_mps     = str(self._device) == "mps"
 
         self._model.train()
         # Keep frozen encoder blocks in eval mode so their BatchNorm layers
@@ -247,10 +252,14 @@ class ExperimentTrainer:
             total = 0.0
             for imgs, masks in loader:
                 imgs, masks = imgs.to(self._device), masks.to(self._device)
-                optimizer.zero_grad()
+                optimizer.zero_grad(set_to_none=True)
                 loss = _dice_bce(self._model(imgs), masks)
                 loss.backward()
                 optimizer.step()
+                # Flush all pending MPS kernels so the next forward pass sees
+                # the fully-updated weights before recording their version.
+                if on_mps:
+                    torch.mps.synchronize()
                 total += loss.item()
 
             scheduler.step()
