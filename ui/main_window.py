@@ -24,6 +24,7 @@ from core.measurements import ImageState, compute_measurements, render_annotatio
 from core.scale_detector import detect_scale_circle
 from core.coral_segmenter import CoralSegmenter
 from core.experiment_trainer import ExperimentTrainer
+from core.session_store import save_session, load_session
 from utils.csv_writer import CSVWriter
 
 logger = logging.getLogger(__name__)
@@ -369,6 +370,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "No images", "No readable images found in the selected folder.")
             return
 
+        # Restore any previously saved annotation state for this batch
+        n_restored = load_session(self.states, self.output_dir)
+        if n_restored:
+            self._status.showMessage(
+                f"Restored {n_restored} previously annotated image(s)."
+            )
+
         self.film_strip.load_batch(self.states)
         self.current_index = 0
         self._load_current()
@@ -625,6 +633,9 @@ class MainWindow(QMainWindow):
         m = compute_measurements(state)
         if m and self.csv_writer:
             self.csv_writer.write_row(state, m)
+
+        # Persist session state so it survives crashes / re-opens
+        save_session(self.states, self.output_dir)
 
         self._status.showMessage(f"Saved: {out_img.name}")
         self.film_strip.update_item(self.current_index, True, was_auto)

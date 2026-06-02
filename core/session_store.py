@@ -1,0 +1,89 @@
+"""
+session_store — persists per-image annotation state between app sessions.
+
+A single compressed numpy archive (imagek_session.npz) is written to the
+output folder after every approval.  On batch re-open, if that file exists
+alongside the output folder, previously approved images are restored with
+their masks, scale circle, SAM points, notes, and ML flags intact.
+
+File layout inside the .npz
+----------------------------
+  meta         — JSON string: list of per-image metadata dicts
+  footprint_N  — uint8 mask array for image index N (omitted if None)
+  dead_N       — uint8 dead-tissue mask for image index N (omitted if None)
+"""
+import json
+import numpy as np
+from pathlib import Path
+
+
+SESSION_FILE = "imagek_session.npz"
+
+
+def save_session(states, output_dir: Path):
+    """Write all annotation state to {output_dir}/imagek_session.npz."""
+    meta = []
+    arrays = {}
+
+    for i, s in enumerate(states):
+        meta.append({
+            "filename":        s.image_path.name,
+            "scale_cx":        s.scale_cx,
+            "scale_cy":        s.scale_cy,
+            "scale_radius":    s.scale_radius,
+            "notes":           s.notes,
+            "approved":        s.approved,
+            "is_labeled":      s.is_labeled,
+            "is_auto_processed": s.is_auto_processed,
+            "sam_points":      s.sam_points,
+        })
+        if s.mask_footprint is not None:
+            arrays[f"footprint_{i}"] = s.mask_footprint.astype(np.uint8)
+        if s.mask_dead is not None:
+            arrays[f"dead_{i}"] = s.mask_dead.astype(np.uint8)
+
+    arrays["meta"] = np.array([json.dumps(meta)])
+    np.savez_compressed(output_dir / SESSION_FILE, **arrays)
+
+
+def load_session(states, output_dir: Path) -> int:
+    """
+    Restore annotation state from {output_dir}/imagek_session.npz into
+    the ImageState objects in *states* (matched by filename).
+
+    Returns the number of images restored.
+    """
+    path = output_dir / SESSION_FILE
+    if not path.exists():
+        return 0
+
+    archive  = np.load(path, allow_pickle=False)
+    meta     = json.loads(str(archive["meta"][0]))
+
+    # Build a lookup from filename → (meta_entry, archive_index)
+    lookup = {entry["filename"]: (entry, i) for i, entry in enumerate(meta)}
+
+    restored = 0
+    for state in states:
+        if state.image_path.name not in lookup:
+            continue
+
+        entry, i = lookup[state.image_path.name]
+
+        state.scale_cx        = entry["scale_cx"]
+        state.scale_cy        = entry["scale_cy"]
+        state.scale_radius    = entry["scale_radius"]
+        state.notes           = entry["notes"]
+        state.approved        = entry["approved"]
+        state.is_labeled      = entry["is_labeled"]
+        state.is_auto_processed = entry["is_auto_processed"]
+        state.sam_points      = [tuple(p) for p in entry["sam_points"]]
+
+        fp_key   = f"footprint_{i}"
+        dead_key = f"dead_{i}"
+        state.mask_footprint = archive[fp_key].astype(bool)   if fp_key   in archive else None
+        state.mask_dead      = archive[dead_key].astype(bool) if dead_key in archive else None
+
+        restored += 1
+
+    return restored

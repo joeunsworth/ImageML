@@ -83,7 +83,7 @@ def _augment_pair(img_bgr: np.ndarray, mask: np.ndarray):
 class _CoralDataset(Dataset):
     def __init__(self, states, augment: bool = True):
         self._samples = [
-            (s.image_bgr.copy(), s.mask_footprint.copy())
+            (s.image_bgr.copy(), s.mask_footprint.astype(np.uint8) * 255)
             for s in states
             if s.mask_footprint is not None and s.mask_footprint.max() > 0
         ]
