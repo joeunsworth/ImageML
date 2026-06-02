@@ -25,6 +25,8 @@ class ControlPanel(QWidget):
     val_threshold_changed = pyqtSignal(int)
     approved = pyqtSignal()
     train_requested = pyqtSignal()
+    all_dead_requested = pyqtSignal()
+    all_alive_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -272,6 +274,18 @@ class ControlPanel(QWidget):
             self._tool_group.addButton(rb, len(self._tool_group.buttons()))
             paint_row.addWidget(rb)
         layout.addLayout(paint_row)
+
+        # Fill-all shortcuts
+        fill_row = QHBoxLayout()
+        all_dead_btn = QPushButton("All Dead")
+        all_dead_btn.setToolTip("Mark the entire coral mask as dead tissue")
+        all_dead_btn.clicked.connect(self.all_dead_requested.emit)
+        all_alive_btn = QPushButton("All Alive")
+        all_alive_btn.setToolTip("Mark the entire coral mask as alive tissue")
+        all_alive_btn.clicked.connect(self.all_alive_requested.emit)
+        fill_row.addWidget(all_dead_btn)
+        fill_row.addWidget(all_alive_btn)
+        layout.addLayout(fill_row)
 
         group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         return group

@@ -233,6 +233,13 @@ class ExperimentTrainer:
         scheduler  = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=n_epochs)
 
         self._model.train()
+        # Keep frozen encoder blocks in eval mode so their BatchNorm layers
+        # don't update running_mean/running_var inplace — those inplace updates
+        # conflict with MPS autograd and crash loss.backward().
+        for enc in (self._model._enc0, self._model._enc1, self._model._enc2,
+                    self._model._enc3, self._model._enc4):
+            enc.eval()
+
         for epoch in range(n_epochs):
             if cancel_check and cancel_check():
                 return

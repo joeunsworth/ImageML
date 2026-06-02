@@ -407,14 +407,27 @@ class ImageCanvas(QGraphicsView):
         return super().event(event)
 
     def wheelEvent(self, event):
-        # Zoom under the cursor: snapshot the scene point under the mouse,
-        # scale with NoAnchor, then re-centre on that point.
-        factor = 1.15 if event.angleDelta().y() > 0 else 1.0 / 1.15
+        ctrl = event.modifiers() & Qt.KeyboardModifier.ControlModifier
+        if ctrl:
+            # Cmd/Ctrl + scroll → adjust brush size
+            delta = event.angleDelta().y()
+            step  = max(1, self._brush_size // 10)
+            if delta > 0:
+                new_size = min(200, self._brush_size + step)
+            else:
+                new_size = max(2, self._brush_size - step)
+            self._brush_size = new_size
+            self.brush_size_changed.emit(new_size)
+            self._update_brush_cursor(self.mapToScene(event.position().toPoint()))
+            event.accept()
+            return
+
+        # Plain scroll → zoom under the cursor
+        factor   = 1.15 if event.angleDelta().y() > 0 else 1.0 / 1.15
         scene_pt = self.mapToScene(event.position().toPoint())
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
         self.scale(factor, factor)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        # Adjust scroll so the hovered scene point stays under the cursor
         new_vp = self.mapFromScene(scene_pt)
         delta  = event.position().toPoint() - new_vp
         self.horizontalScrollBar().setValue(

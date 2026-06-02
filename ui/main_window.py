@@ -162,6 +162,8 @@ class MainWindow(QMainWindow):
         self.control_panel.val_threshold_changed.connect(self._recompute_mortality)
         self.control_panel.approved.connect(self._approve_current)
         self.control_panel.train_requested.connect(self._train_and_autoprocess)
+        self.control_panel.all_dead_requested.connect(self._fill_all_dead)
+        self.control_panel.all_alive_requested.connect(self._fill_all_alive)
 
         # Wrap in a scroll area so the controls never get squished.
         # SetMinimumSize on the panel's layout ensures the scrollbar appears
@@ -594,6 +596,24 @@ class MainWindow(QMainWindow):
         )
         dead = state.mask_dead if state.mask_dead is not None else np.zeros_like(state.mask_footprint, dtype=bool)
         self.canvas.set_mask(state.mask_footprint, dead)
+        self._update_stats()
+
+    def _fill_all_dead(self):
+        state = self._current_state()
+        if state is None or state.mask_footprint is None:
+            return
+        self._push_undo()
+        state.mask_dead = state.mask_footprint.copy()
+        self.canvas.set_mask(state.mask_footprint, state.mask_dead)
+        self._update_stats()
+
+    def _fill_all_alive(self):
+        state = self._current_state()
+        if state is None or state.mask_footprint is None:
+            return
+        self._push_undo()
+        state.mask_dead = np.zeros_like(state.mask_footprint, dtype=bool)
+        self.canvas.set_mask(state.mask_footprint, state.mask_dead)
         self._update_stats()
 
     # ------------------------------------------------------------------
