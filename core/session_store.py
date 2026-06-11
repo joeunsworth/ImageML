@@ -28,9 +28,14 @@ def save_session(states, output_dir: Path):
     for i, s in enumerate(states):
         meta.append({
             "filename":        s.image_path.name,
+            "scale_type":      s.scale_type,
             "scale_cx":        s.scale_cx,
             "scale_cy":        s.scale_cy,
             "scale_radius":    s.scale_radius,
+            "scale_x1":        s.scale_x1,
+            "scale_y1":        s.scale_y1,
+            "scale_x2":        s.scale_x2,
+            "scale_y2":        s.scale_y2,
             "notes":           s.notes,
             "approved":        s.approved,
             "is_labeled":      s.is_labeled,
@@ -70,9 +75,14 @@ def load_session(states, output_dir: Path) -> int:
 
         entry, i = lookup[state.image_path.name]
 
+        state.scale_type      = entry.get("scale_type", state.scale_type)
         state.scale_cx        = entry["scale_cx"]
         state.scale_cy        = entry["scale_cy"]
         state.scale_radius    = entry["scale_radius"]
+        state.scale_x1        = entry.get("scale_x1", 0.0)
+        state.scale_y1        = entry.get("scale_y1", 0.0)
+        state.scale_x2        = entry.get("scale_x2", 0.0)
+        state.scale_y2        = entry.get("scale_y2", 0.0)
         state.notes           = entry["notes"]
         state.approved        = entry["approved"]
         state.is_labeled      = entry["is_labeled"]

@@ -5,15 +5,31 @@ from pathlib import Path
 from typing import Optional
 
 
+SCALE_RING = "ring"
+SCALE_LINE = "line"
+
+
 @dataclass
 class ImageState:
     image_path: Path
     image_bgr: np.ndarray
 
-    # Scale circle in image pixel coordinates
+    # Scale reference type: "ring" (circular) or "line" (straight ruler/bar)
+    scale_type: str = SCALE_RING
+
+    # Ring scale — circle in image pixel coordinates
     scale_cx: float = 0.0
     scale_cy: float = 0.0
     scale_radius: float = 0.0   # inner radius, pixels
+
+    # Line scale — two endpoints in image pixel coordinates
+    scale_x1: float = 0.0
+    scale_y1: float = 0.0
+    scale_x2: float = 0.0
+    scale_y2: float = 0.0
+
+    # Known real-world length of the scale reference, in mm.
+    # For a ring this is its inner diameter; for a line it is the bar length.
     scale_diameter_mm: float = 0.0
 
     # Full-resolution boolean masks
@@ -38,13 +54,54 @@ class Measurements:
     alive_area_cm2: float = 0.0
     dead_area_cm2: float = 0.0
     pct_mortality: float = 0.0
+    feret_diameter_mm: float = 0.0   # maximum caliper diameter of the footprint
+    perimeter_mm: float = 0.0        # outer contour length of the footprint
+
+
+def scale_px_per_mm(state: ImageState) -> float:
+    """
+    Pixels-per-mm implied by the scale reference, or 0.0 if not set.
+
+    Ring: pixels span the inner diameter (2 × radius).
+    Line: pixels span the distance between the two endpoints.
+    """
+    if state.scale_diameter_mm <= 0:
+        return 0.0
+    if state.scale_type == SCALE_LINE:
+        span_px = float(np.hypot(state.scale_x2 - state.scale_x1,
+                                 state.scale_y2 - state.scale_y1))
+    else:
+        span_px = 2.0 * state.scale_radius
+    if span_px <= 0:
+        return 0.0
+    return span_px / state.scale_diameter_mm
+
+
+def _feret_and_perimeter_px(mask: np.ndarray) -> tuple[float, float]:
+    """Return (max Feret diameter, outer perimeter) of a boolean mask, in pixels."""
+    cnts, _ = cv2.findContours(
+        mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE
+    )
+    if not cnts:
+        return 0.0, 0.0
+    cnt = max(cnts, key=cv2.contourArea)
+
+    perimeter = float(cv2.arcLength(cnt, True))
+
+    # Max Feret diameter = largest distance between any two convex-hull vertices.
+    hull = cv2.convexHull(cnt).reshape(-1, 2).astype(np.float64)
+    if len(hull) < 2:
+        return 0.0, perimeter
+    diffs = hull[:, None, :] - hull[None, :, :]
+    feret = float(np.sqrt((diffs ** 2).sum(axis=2)).max())
+    return feret, perimeter
 
 
 def compute_measurements(state: ImageState) -> Optional[Measurements]:
-    if state.scale_radius <= 0 or state.scale_diameter_mm <= 0:
+    px_per_mm = scale_px_per_mm(state)
+    if px_per_mm <= 0:
         return None
 
-    px_per_mm = (2.0 * state.scale_radius) / state.scale_diameter_mm
     cm2_per_px2 = 1.0 / (px_per_mm ** 2) / 100.0
 
     m = Measurements(px_per_mm=round(px_per_mm, 4))
@@ -59,6 +116,10 @@ def compute_measurements(state: ImageState) -> Optional[Measurements]:
         m.alive_area_cm2 = round(alive_px * cm2_per_px2, 4)
         m.dead_area_cm2 = round(dead_px * cm2_per_px2, 4)
         m.pct_mortality = round(dead_px / footprint_px * 100, 2) if footprint_px > 0 else 0.0
+
+        feret_px, perim_px = _feret_and_perimeter_px(state.mask_footprint)
+        m.feret_diameter_mm = round(feret_px / px_per_mm, 3)
+        m.perimeter_mm = round(perim_px / px_per_mm, 3)
 
     return m
 
@@ -108,7 +169,7 @@ def render_annotation(state: ImageState, overlay_alpha: float = 0.40) -> np.ndar
     Produce an annotated copy of the image:
     - Green tint for alive coral tissue
     - Red tint for dead coral tissue
-    - Cyan circle for the scale ring
+    - Cyan scale reference (ring or line)
     """
     img = state.image_bgr.copy().astype(np.float32)
     overlay = img.copy()
@@ -124,8 +185,18 @@ def render_annotation(state: ImageState, overlay_alpha: float = 0.40) -> np.ndar
     blended = cv2.addWeighted(overlay, overlay_alpha, img, 1.0 - overlay_alpha, 0)
     result = np.clip(blended, 0, 255).astype(np.uint8)
 
-    # Draw scale ring
-    if state.scale_radius > 0:
+    # Draw scale reference
+    if state.scale_type == SCALE_LINE:
+        span = np.hypot(state.scale_x2 - state.scale_x1, state.scale_y2 - state.scale_y1)
+        if span > 0:
+            thick = max(2, int(span * 0.01))
+            p1 = (int(state.scale_x1), int(state.scale_y1))
+            p2 = (int(state.scale_x2), int(state.scale_y2))
+            cv2.line(result, p1, p2, (0, 220, 255), thickness=thick)
+            # End caps perpendicular to the line for readability
+            cv2.circle(result, p1, thick + 1, (0, 220, 255), -1)
+            cv2.circle(result, p2, thick + 1, (0, 220, 255), -1)
+    elif state.scale_radius > 0:
         cv2.circle(
             result,
             (int(state.scale_cx), int(state.scale_cy)),

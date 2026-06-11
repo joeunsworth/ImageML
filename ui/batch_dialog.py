@@ -3,9 +3,11 @@ from pathlib import Path
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QFileDialog, QListWidget, QDoubleSpinBox,
-    QDialogButtonBox, QGroupBox, QMessageBox,
+    QDialogButtonBox, QGroupBox, QMessageBox, QRadioButton, QButtonGroup,
 )
 from PyQt6.QtCore import Qt
+
+from core.measurements import SCALE_RING, SCALE_LINE
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"}
 
@@ -40,18 +42,39 @@ class BatchDialog(QDialog):
         layout.addWidget(QLabel("Images found:"))
         layout.addWidget(self._image_list)
 
-        # --- Scale diameter ---
+        # --- Scale reference ---
         scale_group = QGroupBox("Scale Reference")
-        scale_layout = QHBoxLayout(scale_group)
-        scale_layout.addWidget(QLabel("Inner diameter of scale ring:"))
+        scale_layout = QVBoxLayout(scale_group)
+
+        # Scale type: ring (circular) vs line (straight ruler/bar)
+        type_row = QHBoxLayout()
+        type_row.addWidget(QLabel("Type:"))
+        self._scale_type_group = QButtonGroup(self)
+        self._ring_radio = QRadioButton("Ring (circular)")
+        self._ring_radio.setChecked(True)
+        self._line_radio = QRadioButton("Straight (ruler / bar)")
+        self._scale_type_group.addButton(self._ring_radio)
+        self._scale_type_group.addButton(self._line_radio)
+        type_row.addWidget(self._ring_radio)
+        type_row.addWidget(self._line_radio)
+        type_row.addStretch()
+        scale_layout.addLayout(type_row)
+
+        # Known length
+        len_row = QHBoxLayout()
+        self._diam_label = QLabel("Inner diameter of scale ring:")
+        len_row.addWidget(self._diam_label)
         self._diam_spin = QDoubleSpinBox()
         self._diam_spin.setRange(1.0, 1000.0)
         self._diam_spin.setValue(50.0)
         self._diam_spin.setDecimals(1)
         self._diam_spin.setSuffix(" mm")
         self._diam_spin.setMinimumWidth(120)
-        scale_layout.addWidget(self._diam_spin)
-        scale_layout.addStretch()
+        len_row.addWidget(self._diam_spin)
+        len_row.addStretch()
+        scale_layout.addLayout(len_row)
+
+        self._scale_type_group.buttonClicked.connect(self._on_scale_type_changed)
         layout.addWidget(scale_group)
 
         # --- Output folder ---
@@ -73,6 +96,12 @@ class BatchDialog(QDialog):
         buttons.accepted.connect(self._on_accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def _on_scale_type_changed(self):
+        if self._line_radio.isChecked():
+            self._diam_label.setText("Known length of scale bar:")
+        else:
+            self._diam_label.setText("Inner diameter of scale ring:")
 
     def _browse_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Image Folder")
@@ -109,7 +138,8 @@ class BatchDialog(QDialog):
             return
         self.accept()
 
-    def get_result(self) -> tuple[list[Path], float, Path]:
-        """Returns (image_paths, diameter_mm, output_dir)."""
+    def get_result(self) -> tuple[list[Path], float, Path, str]:
+        """Returns (image_paths, length_mm, output_dir, scale_type)."""
         out = self._output_dir or (Path(self._folder_edit.text()) / "output")
-        return self._image_paths, self._diam_spin.value(), out
+        scale_type = SCALE_LINE if self._line_radio.isChecked() else SCALE_RING
+        return self._image_paths, self._diam_spin.value(), out, scale_type

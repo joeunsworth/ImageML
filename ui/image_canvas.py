@@ -2,9 +2,12 @@ import math
 import numpy as np
 import cv2
 
-from PyQt6.QtWidgets import QGraphicsView, QGraphicsScene, QGraphicsPixmapItem, QGraphicsEllipseItem
-from PyQt6.QtCore import Qt, QPointF, pyqtSignal, QRectF, QEvent
-from PyQt6.QtGui import QPixmap, QImage, QColor, QPen, QBrush, QPainter, QCursor
+from PyQt6.QtWidgets import (
+    QGraphicsView, QGraphicsScene, QGraphicsPixmapItem, QGraphicsEllipseItem,
+    QGraphicsLineItem, QGraphicsSimpleTextItem, QGraphicsRectItem,
+)
+from PyQt6.QtCore import Qt, QPointF, QLineF, pyqtSignal, QRectF, QEvent
+from PyQt6.QtGui import QPixmap, QImage, QColor, QPen, QBrush, QPainter, QCursor, QFont
 
 # Tool mode constants
 TOOL_NONE = "none"
@@ -14,6 +17,11 @@ TOOL_BRUSH_ADD = "brush_add"
 TOOL_BRUSH_ERASE = "brush_erase"
 TOOL_BRUSH_DEAD = "brush_dead"
 TOOL_BRUSH_ALIVE = "brush_alive"
+TOOL_MEASURE = "measure"
+
+# Scale reference modes
+SCALE_RING = "ring"
+SCALE_LINE = "line"
 
 _BRUSH_TOOLS = {TOOL_BRUSH_ADD, TOOL_BRUSH_ERASE, TOOL_BRUSH_DEAD, TOOL_BRUSH_ALIVE}
 
@@ -28,14 +36,16 @@ _KEY_TOOLS = {
     Qt.Key.Key_D: TOOL_BRUSH_ERASE,
     Qt.Key.Key_E: TOOL_BRUSH_DEAD,
     Qt.Key.Key_R: TOOL_BRUSH_ALIVE,
+    Qt.Key.Key_M: TOOL_MEASURE,
 }
 
 
 class ImageCanvas(QGraphicsView):
     scale_changed        = pyqtSignal(float, float, float)  # cx, cy, radius (image coords)
+    scale_line_changed   = pyqtSignal(float, float, float, float)  # x1, y1, x2, y2
     mask_changed         = pyqtSignal()                     # mask painted (on mouse release)
     painting_started     = pyqtSignal()                     # brush first touched (for undo)
-    handle_drag_started  = pyqtSignal()                     # scale-ring handle pressed (for undo)
+    handle_drag_started  = pyqtSignal()                     # scale handle pressed (for undo)
     sam_point_added      = pyqtSignal(int, int, int)        # x, y, label
     zoom_changed         = pyqtSignal(float)                # zoom % of fit-to-view
     tool_requested       = pyqtSignal(str)                  # keyboard shortcut requested tool change
@@ -73,10 +83,29 @@ class ImageCanvas(QGraphicsView):
         self._mask_dead:       np.ndarray | None = None
         self._overlay_visible  = True
 
-        # Scale circle state (image pixel coords)
+        # Scale state (image pixel coords)
+        self._scale_mode = SCALE_RING
         self._scale_cx = 0.0
         self._scale_cy = 0.0
         self._scale_r  = 0.0
+        # Line scale endpoints
+        self._line_x1 = 0.0
+        self._line_y1 = 0.0
+        self._line_x2 = 0.0
+        self._line_y2 = 0.0
+
+        # Line scale scene items
+        self._scale_line_item: QGraphicsLineItem | None = None
+        self._handle_line1:    QGraphicsEllipseItem | None = None
+        self._handle_line2:    QGraphicsEllipseItem | None = None
+
+        # Ruler / measurement tool state
+        self._px_per_mm = 0.0
+        self._measure_start: QPointF | None = None
+        self._measuring     = False
+        self._measure_line_item:  QGraphicsLineItem | None = None
+        self._measure_label_item: QGraphicsSimpleTextItem | None = None
+        self._measure_label_bg:   QGraphicsRectItem | None = None
 
         # Tool state
         self._tool       = TOOL_NONE
@@ -155,6 +184,52 @@ class ImageCanvas(QGraphicsView):
             self._scene.addItem(h)
             setattr(self, attr, h)
 
+        # Line scale: line + two endpoint handles (hidden unless in line mode)
+        line_pen = QPen(QColor(0, 220, 255), 3)
+        line_pen.setCosmetic(True)
+        self._scale_line_item = QGraphicsLineItem()
+        self._scale_line_item.setZValue(15)
+        self._scale_line_item.setPen(line_pen)
+        self._scene.addItem(self._scale_line_item)
+
+        for attr in ("_handle_line1", "_handle_line2"):
+            h = QGraphicsEllipseItem(-r, -r, r*2, r*2)
+            h.setZValue(20)
+            h.setBrush(QBrush(QColor(255, 140, 0)))
+            h.setPen(pen2)
+            self._scene.addItem(h)
+            setattr(self, attr, h)
+
+        # Measurement (ruler) tool: line + text label with background (hidden by default)
+        meas_pen = QPen(QColor(255, 230, 0), 2)
+        meas_pen.setCosmetic(True)
+        meas_pen.setStyle(Qt.PenStyle.DashLine)
+        self._measure_line_item = QGraphicsLineItem()
+        self._measure_line_item.setZValue(40)
+        self._measure_line_item.setPen(meas_pen)
+        self._measure_line_item.setVisible(False)
+        self._scene.addItem(self._measure_line_item)
+
+        self._measure_label_bg = QGraphicsRectItem()
+        self._measure_label_bg.setZValue(40)
+        self._measure_label_bg.setBrush(QBrush(QColor(0, 0, 0, 180)))
+        self._measure_label_bg.setPen(QPen(Qt.PenStyle.NoPen))
+        self._measure_label_bg.setVisible(False)
+        self._scene.addItem(self._measure_label_bg)
+
+        self._measure_label_item = QGraphicsSimpleTextItem()
+        self._measure_label_item.setZValue(41)
+        self._measure_label_item.setBrush(QBrush(QColor(255, 255, 0)))
+        self._measure_label_item.setVisible(False)
+        # Keep label readable at any zoom
+        self._measure_label_item.setFlag(
+            QGraphicsSimpleTextItem.GraphicsItemFlag.ItemIgnoresTransformations, True
+        )
+        self._measure_label_bg.setFlag(
+            QGraphicsRectItem.GraphicsItemFlag.ItemIgnoresTransformations, True
+        )
+        self._scene.addItem(self._measure_label_item)
+
         # Brush cursor circle (always present but hidden until needed)
         self._brush_cursor = QGraphicsEllipseItem()
         self._brush_cursor.setZValue(50)
@@ -170,10 +245,26 @@ class ImageCanvas(QGraphicsView):
         self._scale_cx = self._img_w / 2
         self._scale_cy = self._img_h / 2
         self._scale_r  = min(self._img_w, self._img_h) * 0.3
+        # Default line endpoints: a horizontal span across the image centre
+        self._line_x1 = self._img_w * 0.35
+        self._line_y1 = self._img_h / 2
+        self._line_x2 = self._img_w * 0.65
+        self._line_y2 = self._img_h / 2
+        # Measurement state resets per image
+        self._measure_start = None
+        self._measuring     = False
         self.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
         self._fit_scale = self.transform().m11()
         self._update_scale_visual()
         self._emit_zoom()
+
+    def set_scale_mode(self, mode: str):
+        """Switch between ring and line scale references."""
+        self._scale_mode = mode if mode in (SCALE_RING, SCALE_LINE) else SCALE_RING
+        self._update_scale_visual()
+
+    def get_scale_mode(self) -> str:
+        return self._scale_mode
 
     def set_scale_circle(self, cx: float, cy: float, r: float):
         self._scale_cx     = cx
@@ -185,6 +276,18 @@ class ImageCanvas(QGraphicsView):
 
     def get_scale_circle(self) -> tuple[float, float, float]:
         return self._scale_cx, self._scale_cy, self._scale_r
+
+    def set_scale_line(self, x1: float, y1: float, x2: float, y2: float):
+        self._line_x1, self._line_y1 = x1, y1
+        self._line_x2, self._line_y2 = x2, y2
+        self._update_scale_visual()
+
+    def get_scale_line(self) -> tuple[float, float, float, float]:
+        return self._line_x1, self._line_y1, self._line_x2, self._line_y2
+
+    def set_px_per_mm(self, px_per_mm: float):
+        """Scale factor used by the ruler tool to convert pixels → mm."""
+        self._px_per_mm = max(0.0, px_per_mm)
 
     def set_mask(self, footprint: np.ndarray | None, dead: np.ndarray | None):
         self._mask_footprint = footprint.astype(bool) if footprint is not None else None
@@ -200,10 +303,13 @@ class ImageCanvas(QGraphicsView):
         self._redraw_mask_overlay()
 
     def set_tool(self, tool: str):
+        # Leaving the ruler tool clears any on-screen measurement
+        if self._tool == TOOL_MEASURE and tool != TOOL_MEASURE:
+            self._hide_measure()
         self._tool = tool
         if tool in _BRUSH_TOOLS:
             self.setCursor(QCursor(Qt.CursorShape.BlankCursor))
-        elif tool in (TOOL_SAM_POS, TOOL_SAM_NEG):
+        elif tool in (TOOL_SAM_POS, TOOL_SAM_NEG, TOOL_MEASURE):
             self.setCursor(QCursor(Qt.CursorShape.CrossCursor))
             if self._brush_cursor:
                 self._brush_cursor.setVisible(False)
@@ -290,6 +396,13 @@ class ImageCanvas(QGraphicsView):
             p = item.pos()
             return math.hypot(scene_pos.x() - p.x(), scene_pos.y() - p.y())
 
+        if self._scale_mode == SCALE_LINE:
+            if self._handle_line1 and dist(self._handle_line1) <= hit_r:
+                return "line1"
+            if self._handle_line2 and dist(self._handle_line2) <= hit_r:
+                return "line2"
+            return None
+
         if dist(self._handle_center) <= hit_r:
             return "center"
         if self._handle_edge_r and dist(self._handle_edge_r) <= hit_r:
@@ -303,22 +416,43 @@ class ImageCanvas(QGraphicsView):
     def _update_scale_visual(self):
         if self._scale_circle_item is None:
             return
-        r = self._scale_r
-        self._scale_circle_item.setRect(
-            QRectF(self._scale_cx - r, self._scale_cy - r, r*2, r*2)
-        )
-        if self._handle_center:
-            self._handle_center.setPos(self._scale_cx, self._scale_cy)
-        if self._handle_edge_r:
-            self._handle_edge_r.setPos(
-                self._scale_cx + self._scale_r * math.cos(self._edge_r_angle),
-                self._scale_cy + self._scale_r * math.sin(self._edge_r_angle),
+
+        ring = self._scale_mode == SCALE_RING
+
+        # Show only the items for the active scale mode
+        self._scale_circle_item.setVisible(ring)
+        if self._handle_center: self._handle_center.setVisible(ring)
+        if self._handle_edge_r: self._handle_edge_r.setVisible(ring)
+        if self._handle_edge_l: self._handle_edge_l.setVisible(ring)
+        if self._scale_line_item: self._scale_line_item.setVisible(not ring)
+        if self._handle_line1:    self._handle_line1.setVisible(not ring)
+        if self._handle_line2:    self._handle_line2.setVisible(not ring)
+
+        if ring:
+            r = self._scale_r
+            self._scale_circle_item.setRect(
+                QRectF(self._scale_cx - r, self._scale_cy - r, r*2, r*2)
             )
-        if self._handle_edge_l:
-            self._handle_edge_l.setPos(
-                self._scale_cx + self._scale_r * math.cos(self._edge_l_angle),
-                self._scale_cy + self._scale_r * math.sin(self._edge_l_angle),
+            if self._handle_center:
+                self._handle_center.setPos(self._scale_cx, self._scale_cy)
+            if self._handle_edge_r:
+                self._handle_edge_r.setPos(
+                    self._scale_cx + self._scale_r * math.cos(self._edge_r_angle),
+                    self._scale_cy + self._scale_r * math.sin(self._edge_r_angle),
+                )
+            if self._handle_edge_l:
+                self._handle_edge_l.setPos(
+                    self._scale_cx + self._scale_r * math.cos(self._edge_l_angle),
+                    self._scale_cy + self._scale_r * math.sin(self._edge_l_angle),
+                )
+        else:
+            self._scale_line_item.setLine(
+                self._line_x1, self._line_y1, self._line_x2, self._line_y2
             )
+            if self._handle_line1:
+                self._handle_line1.setPos(self._line_x1, self._line_y1)
+            if self._handle_line2:
+                self._handle_line2.setPos(self._line_x2, self._line_y2)
 
     def _redraw_mask_overlay(self):
         if self._mask_item is None:
@@ -386,7 +520,7 @@ class ImageCanvas(QGraphicsView):
     def _restore_cursor(self):
         if self._tool in _BRUSH_TOOLS:
             self.setCursor(QCursor(Qt.CursorShape.BlankCursor))
-        elif self._tool in (TOOL_SAM_POS, TOOL_SAM_NEG):
+        elif self._tool in (TOOL_SAM_POS, TOOL_SAM_NEG, TOOL_MEASURE):
             self.setCursor(QCursor(Qt.CursorShape.CrossCursor))
         else:
             self.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
@@ -458,6 +592,13 @@ class ImageCanvas(QGraphicsView):
 
         scene_pos = self.mapToScene(event.position().toPoint())
 
+        # Measurement (ruler) tool — start a new measurement line
+        if self._tool == TOOL_MEASURE:
+            self._measuring     = True
+            self._measure_start = scene_pos
+            self._update_measure(scene_pos)
+            return
+
         # Scale handle
         hit = self._hit_handle(scene_pos)
         if hit is not None:
@@ -469,10 +610,12 @@ class ImageCanvas(QGraphicsView):
                 # Anchor = current scene position of the LEFT handle (stays fixed)
                 self._drag_anchor_pt = QPointF(self._handle_edge_l.pos())
                 self._drag_offset    = QPointF(0, 0)
-            else:  # edge_l
+            elif hit == "edge_l":
                 # Anchor = current scene position of the RIGHT handle (stays fixed)
                 self._drag_anchor_pt = QPointF(self._handle_edge_r.pos())
                 self._drag_offset    = QPointF(0, 0)
+            else:  # line1 / line2 — drag that endpoint freely
+                self._drag_offset = QPointF(0, 0)
             self.setCursor(QCursor(Qt.CursorShape.SizeAllCursor))
             return
 
@@ -508,7 +651,21 @@ class ImageCanvas(QGraphicsView):
             )
             return
 
+        if self._measuring:
+            self._update_measure(scene_pos)
+            return
+
         if self._dragging_handle is not None:
+            if self._dragging_handle in ("line1", "line2"):
+                if self._dragging_handle == "line1":
+                    self._line_x1, self._line_y1 = scene_pos.x(), scene_pos.y()
+                else:
+                    self._line_x2, self._line_y2 = scene_pos.x(), scene_pos.y()
+                self._update_scale_visual()
+                self.scale_line_changed.emit(
+                    self._line_x1, self._line_y1, self._line_x2, self._line_y2
+                )
+                return
             if self._dragging_handle == "center":
                 target = scene_pos - self._drag_offset
                 self._scale_cx = target.x()
@@ -555,6 +712,11 @@ class ImageCanvas(QGraphicsView):
                 self.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
             return
 
+        if self._measuring:
+            # Stop updating but leave the final measurement on screen
+            self._measuring = False
+            return
+
         if self._dragging_handle is not None:
             self._dragging_handle = None
             self._restore_cursor()
@@ -565,6 +727,45 @@ class ImageCanvas(QGraphicsView):
             self._last_paint_pos = None
             self.mask_changed.emit()
             return
+
+    # ── Ruler / measurement tool ──────────────────────────────────────
+
+    def _update_measure(self, scene_pos: QPointF):
+        """Draw/refresh the measurement line and its distance label."""
+        if self._measure_start is None or self._measure_line_item is None:
+            return
+        x1, y1 = self._measure_start.x(), self._measure_start.y()
+        x2, y2 = scene_pos.x(), scene_pos.y()
+        self._measure_line_item.setLine(x1, y1, x2, y2)
+        self._measure_line_item.setVisible(True)
+
+        dist_px = math.hypot(x2 - x1, y2 - y1)
+        if self._px_per_mm > 0:
+            mm = dist_px / self._px_per_mm
+            text = f"{mm:.1f} mm  ({mm/10:.2f} cm)" if mm >= 10 else f"{mm:.2f} mm"
+        else:
+            text = f"{dist_px:.0f} px  (set scale first)"
+
+        self._measure_label_item.setText(text)
+        # Position the label near the line's midpoint, in viewport-independent coords
+        mid_scene = QPointF((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+        mid_view  = self.mapFromScene(mid_scene)
+        label_scene = self.mapToScene(mid_view.x() + 8, mid_view.y() - 22)
+        self._measure_label_item.setPos(label_scene)
+        self._measure_label_item.setVisible(True)
+
+        # Background rectangle behind the (transformation-ignoring) text
+        br = self._measure_label_item.boundingRect()
+        self._measure_label_bg.setRect(QRectF(0, 0, br.width() + 8, br.height() + 4))
+        self._measure_label_bg.setPos(self.mapToScene(mid_view.x() + 4, mid_view.y() - 24))
+        self._measure_label_bg.setVisible(True)
+
+    def _hide_measure(self):
+        for item in (self._measure_line_item, self._measure_label_item, self._measure_label_bg):
+            if item:
+                item.setVisible(False)
+        self._measure_start = None
+        self._measuring     = False
 
     # ── Brush painting ────────────────────────────────────────────────
 

@@ -5,12 +5,15 @@ from core.measurements import ImageState, Measurements
 
 FIELDNAMES = [
     "filename",
-    "scale_diameter_mm",
+    "scale_type",
+    "scale_length_mm",
     "px_per_mm",
     "coral_area_cm2",
     "alive_area_cm2",
     "dead_area_cm2",
     "pct_mortality",
+    "feret_diameter_mm",
+    "perimeter_mm",
     "notes",
 ]
 
@@ -29,12 +32,15 @@ class CSVWriter:
         filename = state.image_path.name
         row = {
             "filename": filename,
-            "scale_diameter_mm": state.scale_diameter_mm,
+            "scale_type": state.scale_type,
+            "scale_length_mm": state.scale_diameter_mm,
             "px_per_mm": measurements.px_per_mm,
             "coral_area_cm2": measurements.coral_area_cm2,
             "alive_area_cm2": measurements.alive_area_cm2,
             "dead_area_cm2": measurements.dead_area_cm2,
             "pct_mortality": measurements.pct_mortality,
+            "feret_diameter_mm": measurements.feret_diameter_mm,
+            "perimeter_mm": measurements.perimeter_mm,
             "notes": state.notes,
         }
         mode = "a"

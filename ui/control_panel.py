@@ -8,6 +8,7 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from ui.image_canvas import (
     TOOL_NONE, TOOL_SAM_POS, TOOL_SAM_NEG,
     TOOL_BRUSH_ADD, TOOL_BRUSH_ERASE, TOOL_BRUSH_DEAD, TOOL_BRUSH_ALIVE,
+    TOOL_MEASURE,
 )
 
 SAT_DEFAULT = 40
@@ -27,6 +28,7 @@ class ControlPanel(QWidget):
     train_requested = pyqtSignal()
     all_dead_requested = pyqtSignal()
     all_alive_requested = pyqtSignal()
+    mortality_edit_started = pyqtSignal()   # slider pressed — snapshot for undo
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -111,24 +113,50 @@ class ControlPanel(QWidget):
     # ── Step 1 ────────────────────────────────────────────────────────
 
     def _build_scale_group(self) -> QGroupBox:
-        group = QGroupBox("Step 1 — Scale Ring")
+        group = QGroupBox("Step 1 — Scale")
         layout = QVBoxLayout(group)
         layout.setSpacing(6)
 
-        detect_btn = QPushButton("Auto-detect Scale Ring")
-        detect_btn.clicked.connect(self.run_detect_scale_requested.emit)
-        layout.addWidget(detect_btn)
+        self._detect_btn = QPushButton("Auto-detect Scale Ring")
+        self._detect_btn.clicked.connect(self.run_detect_scale_requested.emit)
+        layout.addWidget(self._detect_btn)
 
-        hint = QLabel(
+        self._scale_hint = QLabel(
             "• Yellow handle — drag to move\n"
-            "• Orange handles — drag anywhere\n"
-            "  to resize and reposition\n"
+            "• Orange handles — drag to resize\n"
             "• Space + drag — pan"
         )
-        hint.setStyleSheet("color: #888; font-size: 11px;")
-        layout.addWidget(hint)
+        self._scale_hint.setStyleSheet("color: #888; font-size: 11px;")
+        layout.addWidget(self._scale_hint)
+
+        # Ruler / distance measurement tool
+        ruler_rb = QRadioButton("📏 Measure distance  [M]")
+        ruler_rb.setProperty("tool_id", TOOL_MEASURE)
+        ruler_rb.setToolTip("Drag on the image to measure a scale-referenced distance")
+        self._tool_group.addButton(ruler_rb, len(self._tool_group.buttons()))
+        layout.addWidget(ruler_rb)
+
         group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         return group
+
+    def set_scale_type(self, scale_type: str):
+        """Update Step 1 labels to match the active scale reference type."""
+        if scale_type == "line":
+            self._detect_btn.setEnabled(False)
+            self._detect_btn.setText("Auto-detect (ring only)")
+            self._scale_hint.setText(
+                "• Drag the two orange endpoints\n"
+                "  onto the scale bar\n"
+                "• Space + drag — pan"
+            )
+        else:
+            self._detect_btn.setEnabled(True)
+            self._detect_btn.setText("Auto-detect Scale Ring")
+            self._scale_hint.setText(
+                "• Yellow handle — drag to move\n"
+                "• Orange handles — drag to resize\n"
+                "• Space + drag — pan"
+            )
 
     # ── Collapsible tip ───────────────────────────────────────────────
 
@@ -200,10 +228,10 @@ class ControlPanel(QWidget):
             (TOOL_BRUSH_ADD,   "🖌  Brush — add to mask  [S]"),
             (TOOL_BRUSH_ERASE, "⬜ Brush — erase from mask  [D]"),
         ]
-        for i, (tool_id, label) in enumerate(tools):
+        for tool_id, label in tools:
             rb = QRadioButton(label)
             rb.setProperty("tool_id", tool_id)
-            self._tool_group.addButton(rb, i)
+            self._tool_group.addButton(rb, len(self._tool_group.buttons()))
             layout.addWidget(rb)
 
         tip = self._build_tip_box([
@@ -238,6 +266,7 @@ class ControlPanel(QWidget):
             self._sat_label.setText(str(v)),
             self.sat_threshold_changed.emit(v),
         ))
+        self._sat_slider.sliderPressed.connect(self.mortality_edit_started.emit)
         sat_row.addWidget(self._sat_slider)
         sat_row.addWidget(self._sat_label)
         layout.addLayout(sat_row)
@@ -253,6 +282,7 @@ class ControlPanel(QWidget):
             self._val_label.setText(str(v)),
             self.val_threshold_changed.emit(v),
         ))
+        self._val_slider.sliderPressed.connect(self.mortality_edit_started.emit)
         val_row.addWidget(self._val_slider)
         val_row.addWidget(self._val_label)
         layout.addLayout(val_row)

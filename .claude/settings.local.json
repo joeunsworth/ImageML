@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python3 -c ' *)",
+      "Bash(ls /Library/Frameworks/Python.framework/Versions/3.14/lib/python3.14/site-packages/ | grep -i pyqt)",
+      "Bash(python3 -m py_compile \"/Users/junsworth/Downloads/Image Analyzer/ui/image_canvas.py\")",
+      "Bash(python3 -m py_compile \"/Users/junsworth/Downloads/Image Analyzer/ui/control_panel.py\")",
+      "Bash(python3 -m py_compile \"/Users/junsworth/Downloads/Image Analyzer/ui/main_window.py\")",
+      "Bash(python3 -m py_compile ui/main_window.py ui/image_canvas.py ui/control_panel.py core/scale_detector.py core/measurements.py)",
+      "Bash(python3 -m py_compile ui/image_canvas.py ui/control_panel.py ui/main_window.py)",
+      "Bash(python3 -m py_compile ui/film_strip.py ui/control_panel.py ui/image_canvas.py ui/main_window.py)",
+      "Bash(git init *)",
+      "Bash(git add *)"
+    ]
+  }
+}

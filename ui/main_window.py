@@ -13,14 +13,17 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QAction, QKeySequence, QShortcut
 
-from ui.image_canvas import ImageCanvas, TOOL_NONE, TOOL_SAM_POS
+from ui.image_canvas import ImageCanvas, TOOL_NONE, TOOL_SAM_POS, TOOL_MEASURE
 from ui.film_strip import FilmStripWidget
 from ui.control_panel import ControlPanel
 from ui.stats_panel import StatsPanel
 from ui.batch_dialog import BatchDialog
 from ui.training_dialog import TrainingDialog
 from ui.auto_process_dialog import AutoProcessDialog
-from core.measurements import ImageState, compute_measurements, render_annotation, auto_classify_mortality
+from core.measurements import (
+    ImageState, compute_measurements, render_annotation, auto_classify_mortality,
+    SCALE_RING, SCALE_LINE,
+)
 from core.scale_detector import detect_scale_circle
 from core.coral_segmenter import CoralSegmenter
 from core.experiment_trainer import ExperimentTrainer
@@ -92,6 +95,7 @@ class MainWindow(QMainWindow):
 
         # Undo stack — list of state snapshots for the current image
         self._undo_stack: list[dict] = []
+        self._redo_stack: list[dict] = []
 
         # Per-experiment ML model
         self.trainer = ExperimentTrainer()
@@ -128,6 +132,7 @@ class MainWindow(QMainWindow):
 
         self.canvas = ImageCanvas()
         self.canvas.scale_changed.connect(self._on_scale_changed)
+        self.canvas.scale_line_changed.connect(self._on_scale_line_changed)
         self.canvas.mask_changed.connect(self._on_mask_changed)
         self.canvas.painting_started.connect(self._push_undo)
         self.canvas.handle_drag_started.connect(self._push_undo)
@@ -160,6 +165,7 @@ class MainWindow(QMainWindow):
         self.control_panel.clear_mask_requested.connect(self._clear_mask)
         self.control_panel.sat_threshold_changed.connect(self._recompute_mortality)
         self.control_panel.val_threshold_changed.connect(self._recompute_mortality)
+        self.control_panel.mortality_edit_started.connect(self._push_undo)
         self.control_panel.approved.connect(self._approve_current)
         self.control_panel.train_requested.connect(self._train_and_autoprocess)
         self.control_panel.all_dead_requested.connect(self._fill_all_dead)
@@ -343,7 +349,7 @@ class MainWindow(QMainWindow):
         if not dlg.exec():
             return
 
-        paths, diameter_mm, output_dir = dlg.get_result()
+        paths, diameter_mm, output_dir, scale_type = dlg.get_result()
         if not paths:
             return
 
@@ -371,6 +377,7 @@ class MainWindow(QMainWindow):
                     image_path=p,
                     image_bgr=img,
                     scale_diameter_mm=diameter_mm,
+                    scale_type=scale_type,
                 ))
 
         if not self.states:
@@ -399,28 +406,45 @@ class MainWindow(QMainWindow):
             return
         state = self.states[self.current_index]
 
-        # Clear undo history whenever we move to a different image
+        # Clear undo/redo history whenever we move to a different image
         self._undo_stack.clear()
+        self._redo_stack.clear()
 
         self.canvas.load_image(state.image_bgr)
+        self.canvas.set_scale_mode(state.scale_type)
+        self.control_panel.set_scale_type(state.scale_type)
 
-        # Scale circle: restore saved, or inherit from previous image, or auto-detect
-        if state.scale_radius > 0:
-            self.canvas.set_scale_circle(state.scale_cx, state.scale_cy, state.scale_radius)
-        elif self.current_index > 0:
-            prev = self.states[self.current_index - 1]
-            if prev.scale_radius > 0:
+        prev = self.states[self.current_index - 1] if self.current_index > 0 else None
+        if state.scale_type == SCALE_LINE:
+            # Restore saved line, or inherit from previous image, or keep default
+            if state.scale_x2 != state.scale_x1 or state.scale_y2 != state.scale_y1:
+                self.canvas.set_scale_line(state.scale_x1, state.scale_y1,
+                                           state.scale_x2, state.scale_y2)
+            elif prev is not None and (prev.scale_x2 != prev.scale_x1 or prev.scale_y2 != prev.scale_y1):
+                state.scale_x1, state.scale_y1 = prev.scale_x1, prev.scale_y1
+                state.scale_x2, state.scale_y2 = prev.scale_x2, prev.scale_y2
+                self.canvas.set_scale_line(state.scale_x1, state.scale_y1,
+                                           state.scale_x2, state.scale_y2)
+                self._status.showMessage("Scale bar copied from previous image — adjust if needed.")
+            else:
+                # Adopt the canvas's default line endpoints into the state
+                x1, y1, x2, y2 = self.canvas.get_scale_line()
+                state.scale_x1, state.scale_y1, state.scale_x2, state.scale_y2 = x1, y1, x2, y2
+                self._status.showMessage("Place the scale bar endpoints on the ruler.")
+        else:
+            # Ring: restore saved, or inherit from previous image, or auto-detect
+            if state.scale_radius > 0:
+                self.canvas.set_scale_circle(state.scale_cx, state.scale_cy, state.scale_radius)
+            elif prev is not None and prev.scale_radius > 0:
                 self.canvas.set_scale_circle(prev.scale_cx, prev.scale_cy, prev.scale_radius)
                 state.scale_cx, state.scale_cy, state.scale_radius = (
                     prev.scale_cx, prev.scale_cy, prev.scale_radius
                 )
-                self._status.showMessage(
-                    "Scale ring copied from previous image — adjust if needed."
-                )
+                self._status.showMessage("Scale ring copied from previous image — adjust if needed.")
             else:
                 self._detect_scale(save_undo=False)
-        else:
-            self._detect_scale(save_undo=False)
+
+        self._refresh_px_per_mm()
 
         # Restore masks
         if state.mask_footprint is not None:
@@ -459,9 +483,20 @@ class MainWindow(QMainWindow):
     # Scale detection
     # ------------------------------------------------------------------
 
+    def _refresh_px_per_mm(self):
+        """Recompute the scale factor and push it to the canvas (for the ruler tool)."""
+        state = self._current_state()
+        if state is None:
+            return
+        from core.measurements import scale_px_per_mm
+        self.canvas.set_px_per_mm(scale_px_per_mm(state))
+
     def _detect_scale(self, *, save_undo: bool = True):
         state = self._current_state()
         if state is None:
+            return
+        if state.scale_type == SCALE_LINE:
+            self._status.showMessage("Auto-detect is only available for ring scales.")
             return
         if save_undo:
             self._push_undo()
@@ -544,6 +579,15 @@ class MainWindow(QMainWindow):
         state = self._current_state()
         if state:
             state.scale_cx, state.scale_cy, state.scale_radius = cx, cy, r
+            self._refresh_px_per_mm()
+            self._update_stats()
+
+    def _on_scale_line_changed(self, x1: float, y1: float, x2: float, y2: float):
+        state = self._current_state()
+        if state:
+            state.scale_x1, state.scale_y1 = x1, y1
+            state.scale_x2, state.scale_y2 = x2, y2
+            self._refresh_px_per_mm()
             self._update_stats()
 
     def _on_mask_changed(self):
@@ -643,11 +687,7 @@ class MainWindow(QMainWindow):
         state.is_labeled = True
 
         # Sync canvas state back to state object
-        cx, cy, r = self.canvas.get_scale_circle()
-        state.scale_cx, state.scale_cy, state.scale_radius = cx, cy, r
-        fp, dead = self.canvas.get_mask()
-        state.mask_footprint = fp
-        state.mask_dead = dead
+        self._sync_canvas_to_state()
 
         # Save annotated image
         ann = render_annotation(state)
@@ -729,6 +769,10 @@ class MainWindow(QMainWindow):
             return
 
         state = self.states[index]
+        # Snapshot the current image before overwriting it so the user can undo
+        # an auto-processed result applied to the image they're viewing.
+        if index == self.current_index:
+            self._push_undo()
         state.is_auto_processed = True
         state.mask_footprint = mask.astype(bool)
         state.mask_dead = auto_classify_mortality(
@@ -801,6 +845,8 @@ class MainWindow(QMainWindow):
             return
         cx, cy, r = self.canvas.get_scale_circle()
         state.scale_cx, state.scale_cy, state.scale_radius = cx, cy, r
+        x1, y1, x2, y2 = self.canvas.get_scale_line()
+        state.scale_x1, state.scale_y1, state.scale_x2, state.scale_y2 = x1, y1, x2, y2
         fp, dead = self.canvas.get_mask()
         state.mask_footprint = fp
         state.mask_dead = dead
@@ -842,42 +888,50 @@ class MainWindow(QMainWindow):
     # Undo
     # ------------------------------------------------------------------
 
-    def _push_undo(self):
-        """Save a snapshot of the current annotation + scale state onto the undo stack."""
+    def _capture_snapshot(self) -> dict | None:
+        """Return a snapshot dict of the current image's annotation + scale state."""
         state = self._current_state()
         if state is None:
-            return
-        snapshot = {
+            return None
+        return {
             "sam_points":     list(state.sam_points),
             "mask_footprint": state.mask_footprint.copy() if state.mask_footprint is not None else None,
             "mask_dead":      state.mask_dead.copy()      if state.mask_dead      is not None else None,
+            "scale_type":     state.scale_type,
             "scale_cx":       state.scale_cx,
             "scale_cy":       state.scale_cy,
             "scale_radius":   state.scale_radius,
+            "scale_x1":       state.scale_x1,
+            "scale_y1":       state.scale_y1,
+            "scale_x2":       state.scale_x2,
+            "scale_y2":       state.scale_y2,
         }
-        self._undo_stack.append(snapshot)
-        if len(self._undo_stack) > 50:
-            self._undo_stack.pop(0)
 
-    def _undo(self):
-        """Restore the most recent snapshot from the undo stack."""
-        if not self._undo_stack:
-            self._status.showMessage("Nothing to undo.")
-            return
-        snapshot = self._undo_stack.pop()
-        state    = self._current_state()
+    def _restore_snapshot(self, snapshot: dict):
+        """Apply a snapshot dict back onto the current image and rebuild canvas visuals."""
+        state = self._current_state()
         if state is None:
             return
 
         state.sam_points     = snapshot["sam_points"]
         state.mask_footprint = snapshot["mask_footprint"]
         state.mask_dead      = snapshot["mask_dead"]
+        state.scale_type     = snapshot["scale_type"]
         state.scale_cx       = snapshot["scale_cx"]
         state.scale_cy       = snapshot["scale_cy"]
         state.scale_radius   = snapshot["scale_radius"]
+        state.scale_x1       = snapshot["scale_x1"]
+        state.scale_y1       = snapshot["scale_y1"]
+        state.scale_x2       = snapshot["scale_x2"]
+        state.scale_y2       = snapshot["scale_y2"]
 
-        # Rebuild canvas visuals
-        self.canvas.set_scale_circle(state.scale_cx, state.scale_cy, state.scale_radius)
+        # Rebuild canvas scale visual for the correct mode
+        self.canvas.set_scale_mode(state.scale_type)
+        if state.scale_type == SCALE_LINE:
+            self.canvas.set_scale_line(state.scale_x1, state.scale_y1,
+                                       state.scale_x2, state.scale_y2)
+        else:
+            self.canvas.set_scale_circle(state.scale_cx, state.scale_cy, state.scale_radius)
 
         self.canvas.clear_sam_points()
         for x, y, lbl in state.sam_points:
@@ -891,7 +945,38 @@ class MainWindow(QMainWindow):
             self.canvas.clear_mask()
 
         self._update_stats()
+
+    def _push_undo(self):
+        """Snapshot current state for undo; a new action invalidates the redo stack."""
+        snap = self._capture_snapshot()
+        if snap is None:
+            return
+        self._undo_stack.append(snap)
+        if len(self._undo_stack) > 50:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+
+    def _undo(self):
+        """Restore the most recent undo snapshot, saving current state for redo."""
+        if not self._undo_stack:
+            self._status.showMessage("Nothing to undo.")
+            return
+        current = self._capture_snapshot()
+        if current is not None:
+            self._redo_stack.append(current)
+        self._restore_snapshot(self._undo_stack.pop())
         self._status.showMessage(f"Undone  ({len(self._undo_stack)} steps remaining)")
+
+    def _redo(self):
+        """Re-apply the most recently undone snapshot."""
+        if not self._redo_stack:
+            self._status.showMessage("Nothing to redo.")
+            return
+        current = self._capture_snapshot()
+        if current is not None:
+            self._undo_stack.append(current)
+        self._restore_snapshot(self._redo_stack.pop())
+        self._status.showMessage(f"Redone  ({len(self._redo_stack)} steps remaining)")
 
     # ------------------------------------------------------------------
     # Tool activation (canvas keyboard shortcuts → panel sync)
@@ -919,8 +1004,10 @@ class MainWindow(QMainWindow):
             sc = QShortcut(QKeySequence(key_seq), self)
             sc.activated.connect(slot)
 
-        # Undo
+        # Undo / Redo
         _shortcut("Ctrl+Z", self._undo)
+        _shortcut("Ctrl+Shift+Z", self._redo)
+        _shortcut("Ctrl+Y", self._redo)
 
         # Zoom  (Ctrl = Cmd on macOS)
         _shortcut("Ctrl+=", lambda: self.canvas.set_zoom(self.canvas.get_zoom() * 1.25))

@@ -31,13 +31,16 @@ class StatsPanel(QWidget):
         self._alive_val = row("Alive area:", 2)
         self._dead_val  = row("Dead area:", 3)
         self._mort_val  = row("Mortality:", 4)
+        self._feret_val = row("Feret diameter:", 5)
+        self._perim_val = row("Perimeter:", 6)
 
         layout.addWidget(group)
         layout.addStretch()
 
     def update_stats(self, measurements: Optional[Measurements], diameter_mm: float = 0):
         if measurements is None:
-            for v in (self._scale_val, self._coral_val, self._alive_val, self._dead_val, self._mort_val):
+            for v in (self._scale_val, self._coral_val, self._alive_val, self._dead_val,
+                      self._mort_val, self._feret_val, self._perim_val):
                 v.setText("—")
             return
 
@@ -45,6 +48,8 @@ class StatsPanel(QWidget):
         self._coral_val.setText(f"{measurements.coral_area_cm2:.4f} cm²")
         self._alive_val.setText(f"{measurements.alive_area_cm2:.4f} cm²")
         self._dead_val.setText(f"{measurements.dead_area_cm2:.4f} cm²")
+        self._feret_val.setText(f"{measurements.feret_diameter_mm:.2f} mm")
+        self._perim_val.setText(f"{measurements.perimeter_mm:.2f} mm")
 
         pct = measurements.pct_mortality
         color = "#cc0000" if pct > 20 else "#aa6600" if pct > 5 else "#006600"
