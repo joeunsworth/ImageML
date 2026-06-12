@@ -813,6 +813,8 @@ class MainWindow(QMainWindow):
 
     def _on_cover_focus_changed(self, idx: int, total: int):
         if idx < 0:
+            # Sequence finished — zoom back out to the whole frame
+            self.canvas.fit_view()
             self._status.showMessage(f"All {total} cover points classified.")
         else:
             self._status.showMessage(

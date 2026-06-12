@@ -27,6 +27,7 @@ class BatchDialog(QDialog):
 
         self._image_paths: list[Path] = []
         self._output_dir: Path | None = None
+        self._cover_labels = [dict(l) for l in DEFAULT_COVER_CONFIG["labels"]]
 
         layout = QVBoxLayout(self)
 
@@ -119,6 +120,10 @@ class BatchDialog(QDialog):
         cover_row.addWidget(self._cover_layout)
         cover_layout.addLayout(cover_row)
 
+        self._edit_classes_btn = QPushButton("Edit classes…")
+        self._edit_classes_btn.clicked.connect(self._edit_classes)
+        cover_layout.addWidget(self._edit_classes_btn)
+
         layout.addWidget(cover_group)
         self._on_cover_enable_toggled(False)   # start disabled until enabled
 
@@ -149,8 +154,15 @@ class BatchDialog(QDialog):
             self._diam_label.setText("Inner diameter of scale ring:")
 
     def _on_cover_enable_toggled(self, on: bool):
-        for w in (self._cover_aoi, self._cover_npts, self._cover_layout):
+        for w in (self._cover_aoi, self._cover_npts, self._cover_layout,
+                  self._edit_classes_btn):
             w.setEnabled(on)
+
+    def _edit_classes(self):
+        from ui.label_editor_dialog import LabelEditorDialog
+        dlg = LabelEditorDialog(self._cover_labels, self)
+        if dlg.exec():
+            self._cover_labels = dlg.get_labels()
 
     def _browse_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Image Folder")
@@ -210,7 +222,8 @@ class BatchDialog(QDialog):
             li = self._cover_layout.findData(cover.get("layout", LAYOUT_STRATIFIED))
             if li >= 0:
                 self._cover_layout.setCurrentIndex(li)
-            self._saved_cover = cover   # keep labels/extra fields for round-trip
+            if cover.get("labels"):
+                self._cover_labels = [dict(l) for l in cover["labels"]]
 
         if resumed:
             self._resume_label.setText(
@@ -232,14 +245,11 @@ class BatchDialog(QDialog):
         out = self._output_dir or (Path(self._folder_edit.text()) / "output")
         scale_type = SCALE_LINE if self._line_radio.isChecked() else SCALE_RING
 
-        # Preserve any saved labels; the dialog only edits enable/AOI/N/layout
-        labels = getattr(self, "_saved_cover", {}).get("labels",
-                                                        DEFAULT_COVER_CONFIG["labels"])
         cover_config = {
             "enabled":  self._cover_enable.isChecked(),
             "aoi_mode": self._cover_aoi.currentData(),
             "n_points": self._cover_npts.value(),
             "layout":   self._cover_layout.currentData(),
-            "labels":   labels,
+            "labels":   [dict(l) for l in self._cover_labels],
         }
         return self._image_paths, self._diam_spin.value(), out, scale_type, cover_config
