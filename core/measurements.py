@@ -39,6 +39,9 @@ class ImageState:
     # SAM interaction points: list of (x, y, label)
     sam_points: list = field(default_factory=list)
 
+    # Benthic cover point-count: list of {"x": int, "y": int, "label": str|None}
+    cover_points: list = field(default_factory=list)
+
     approved: bool = False
     notes: str = ""
 

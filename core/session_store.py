@@ -65,6 +65,7 @@ def save_session(states, output_dir: Path):
             "is_labeled":      s.is_labeled,
             "is_auto_processed": s.is_auto_processed,
             "sam_points":      s.sam_points,
+            "cover_points":    s.cover_points,
         })
         if s.mask_footprint is not None:
             arrays[f"footprint_{i}"] = s.mask_footprint.astype(np.uint8)
@@ -113,6 +114,7 @@ def load_session(states, output_dir: Path) -> int:
         state.is_labeled      = entry["is_labeled"]
         state.is_auto_processed = entry["is_auto_processed"]
         state.sam_points      = [tuple(p) for p in entry["sam_points"]]
+        state.cover_points    = [dict(p) for p in entry.get("cover_points", [])]
 
         fp_key   = f"footprint_{i}"
         dead_key = f"dead_{i}"
