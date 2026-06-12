@@ -240,6 +240,16 @@ class MainWindow(QMainWindow):
         self._overlay_btn.toggled.connect(self._on_overlay_toggled)
         layout.addWidget(self._overlay_btn)
 
+        self._autozoom_btn = QPushButton("Auto-zoom Scale")
+        self._autozoom_btn.setCheckable(True)
+        self._autozoom_btn.setFixedWidth(120)
+        self._autozoom_btn.setToolTip(
+            "When on, the view zooms to fit the scale (with a 20% margin)\n"
+            "each time you move a scale handle."
+        )
+        self._autozoom_btn.toggled.connect(self.canvas.set_auto_zoom_scale)
+        layout.addWidget(self._autozoom_btn)
+
         # Prevent any zoom-bar control from stealing keyboard focus from the canvas
         for w in bar.findChildren(QAbstractButton):
             w.setFocusPolicy(Qt.FocusPolicy.NoFocus)

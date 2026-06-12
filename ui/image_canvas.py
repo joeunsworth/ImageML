@@ -99,6 +99,10 @@ class ImageCanvas(QGraphicsView):
         self._handle_line1:    QGraphicsEllipseItem | None = None
         self._handle_line2:    QGraphicsEllipseItem | None = None
 
+        # Auto-zoom-to-scale: when on, the view re-fits the scale (with a
+        # buffer) after a scale handle is moved.
+        self._auto_zoom_scale = False
+
         # Ruler / measurement tool state
         self._px_per_mm = 0.0
         self._measure_start: QPointF | None = None
@@ -288,6 +292,39 @@ class ImageCanvas(QGraphicsView):
     def set_px_per_mm(self, px_per_mm: float):
         """Scale factor used by the ruler tool to convert pixels → mm."""
         self._px_per_mm = max(0.0, px_per_mm)
+
+    def set_auto_zoom_scale(self, enabled: bool):
+        """Toggle auto-zoom-to-scale. Enabling it zooms to the scale immediately."""
+        self._auto_zoom_scale = enabled
+        if enabled and self._img_w > 0:
+            self.zoom_to_scale()
+
+    def zoom_to_scale(self, buffer: float = 0.20):
+        """
+        Fit the view to the current scale reference with a margin of *buffer*
+        (fraction of the scale's size) on every side. Works for both ring and
+        line modes; does not alter the fit-to-image reference used by 100% zoom.
+        """
+        if self._img_w == 0:
+            return
+
+        if self._scale_mode == SCALE_LINE:
+            cx = (self._line_x1 + self._line_x2) / 2.0
+            cy = (self._line_y1 + self._line_y2) / 2.0
+            span = math.hypot(self._line_x2 - self._line_x1,
+                              self._line_y2 - self._line_y1)
+        else:
+            cx, cy = self._scale_cx, self._scale_cy
+            span = 2.0 * self._scale_r
+
+        if span <= 0:
+            return
+
+        # Square region centred on the scale, side = span × (1 + 2·buffer).
+        half = (span / 2.0) * (1.0 + 2.0 * buffer)
+        rect = QRectF(cx - half, cy - half, half * 2.0, half * 2.0)
+        self.fitInView(rect, Qt.AspectRatioMode.KeepAspectRatio)
+        self._emit_zoom()
 
     def set_mask(self, footprint: np.ndarray | None, dead: np.ndarray | None):
         self._mask_footprint = footprint.astype(bool) if footprint is not None else None
@@ -720,6 +757,8 @@ class ImageCanvas(QGraphicsView):
         if self._dragging_handle is not None:
             self._dragging_handle = None
             self._restore_cursor()
+            if self._auto_zoom_scale:
+                self.zoom_to_scale()
             return
 
         if self._painting:
