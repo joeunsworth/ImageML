@@ -4,7 +4,7 @@ import cv2
 
 from PyQt6.QtWidgets import (
     QGraphicsView, QGraphicsScene, QGraphicsPixmapItem, QGraphicsEllipseItem,
-    QGraphicsLineItem, QGraphicsSimpleTextItem, QGraphicsRectItem,
+    QGraphicsLineItem, QGraphicsSimpleTextItem, QGraphicsRectItem, QLabel,
 )
 from PyQt6.QtCore import Qt, QPointF, QLineF, pyqtSignal, QRectF, QEvent
 from PyQt6.QtGui import QPixmap, QImage, QColor, QPen, QBrush, QPainter, QCursor, QFont
@@ -27,6 +27,10 @@ _BRUSH_TOOLS = {TOOL_BRUSH_ADD, TOOL_BRUSH_ERASE, TOOL_BRUSH_DEAD, TOOL_BRUSH_AL
 
 HANDLE_RADIUS = 14
 HANDLE_HIT_RADIUS = 24
+
+# Magnifier loupe shown while dragging a scale handle
+LOUPE_SIZE = 130   # on-screen size of the square loupe, in pixels
+LOUPE_MAG  = 5     # magnification factor (source region = LOUPE_SIZE / LOUPE_MAG)
 
 # Keyboard shortcuts: key → tool constant
 _KEY_TOOLS = {
@@ -100,8 +104,18 @@ class ImageCanvas(QGraphicsView):
         self._handle_line2:    QGraphicsEllipseItem | None = None
 
         # Auto-zoom-to-scale: when on, the view re-fits the scale (with a
-        # buffer) after a scale handle is moved.
-        self._auto_zoom_scale = False
+        # buffer) after a scale handle is moved. Enabled by default.
+        self._auto_zoom_scale = True
+        self._autozoom_buffer = 0.10   # fraction of the scale's size, per side
+
+        # Magnifier loupe (child of the viewport so it draws over the scene)
+        self._loupe = QLabel(self.viewport())
+        self._loupe.setFixedSize(LOUPE_SIZE, LOUPE_SIZE)
+        self._loupe.setStyleSheet(
+            "border: 2px solid #00dcff; background: #000;"
+        )
+        self._loupe.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._loupe.hide()
 
         # Ruler / measurement tool state
         self._px_per_mm = 0.0
@@ -299,7 +313,13 @@ class ImageCanvas(QGraphicsView):
         if enabled and self._img_w > 0:
             self.zoom_to_scale()
 
-    def zoom_to_scale(self, buffer: float = 0.20):
+    def set_autozoom_buffer(self, fraction: float):
+        """Set the margin (fraction of the scale's size) used by auto-zoom."""
+        self._autozoom_buffer = max(0.0, fraction)
+        if self._auto_zoom_scale and self._img_w > 0:
+            self.zoom_to_scale()
+
+    def zoom_to_scale(self, buffer: float | None = None):
         """
         Fit the view to the current scale reference with a margin of *buffer*
         (fraction of the scale's size) on every side. Works for both ring and
@@ -307,6 +327,8 @@ class ImageCanvas(QGraphicsView):
         """
         if self._img_w == 0:
             return
+        if buffer is None:
+            buffer = self._autozoom_buffer
 
         if self._scale_mode == SCALE_LINE:
             cx = (self._line_x1 + self._line_x2) / 2.0
@@ -654,6 +676,7 @@ class ImageCanvas(QGraphicsView):
             else:  # line1 / line2 — drag that endpoint freely
                 self._drag_offset = QPointF(0, 0)
             self.setCursor(QCursor(Qt.CursorShape.SizeAllCursor))
+            self._update_loupe(scene_pos, event.position())
             return
 
         # SAM points
@@ -702,6 +725,7 @@ class ImageCanvas(QGraphicsView):
                 self.scale_line_changed.emit(
                     self._line_x1, self._line_y1, self._line_x2, self._line_y2
                 )
+                self._update_loupe(scene_pos, event.position())
                 return
             if self._dragging_handle == "center":
                 target = scene_pos - self._drag_offset
@@ -727,6 +751,7 @@ class ImageCanvas(QGraphicsView):
                     self._edge_r_angle = math.atan2(ay - self._scale_cy, ax - self._scale_cx)
             self._update_scale_visual()
             self.scale_changed.emit(self._scale_cx, self._scale_cy, self._scale_r)
+            self._update_loupe(scene_pos, event.position())
             return
 
         # Brush cursor always tracks mouse when a brush tool is active
@@ -757,6 +782,7 @@ class ImageCanvas(QGraphicsView):
         if self._dragging_handle is not None:
             self._dragging_handle = None
             self._restore_cursor()
+            self._hide_loupe()
             if self._auto_zoom_scale:
                 self.zoom_to_scale()
             return
@@ -805,6 +831,64 @@ class ImageCanvas(QGraphicsView):
                 item.setVisible(False)
         self._measure_start = None
         self._measuring     = False
+
+    # ── Magnifier loupe ───────────────────────────────────────────────
+
+    def _update_loupe(self, scene_pos: QPointF, view_pos: QPointF):
+        """
+        Render a magnified crop of the source image centred on *scene_pos*
+        (the point being dragged) into the loupe, positioned above the cursor.
+        """
+        if self._image_bgr is None:
+            return
+
+        cx = int(round(scene_pos.x()))
+        cy = int(round(scene_pos.y()))
+        src = max(4, LOUPE_SIZE // LOUPE_MAG)   # source crop size in image pixels
+        half = src // 2
+
+        # Build a fixed-size crop, padding with dark grey where it runs off the image
+        crop = np.full((src, src, 3), 40, dtype=np.uint8)
+        x0, y0 = cx - half, cy - half
+        sx0, sy0 = max(0, x0), max(0, y0)
+        sx1, sy1 = min(self._img_w, x0 + src), min(self._img_h, y0 + src)
+        if sx1 > sx0 and sy1 > sy0:
+            dx0, dy0 = sx0 - x0, sy0 - y0
+            crop[dy0:dy0 + (sy1 - sy0), dx0:dx0 + (sx1 - sx0)] = \
+                self._image_bgr[sy0:sy1, sx0:sx1]
+
+        rgb  = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+        qimg = QImage(rgb.data, src, src, src * 3, QImage.Format.Format_RGB888)
+        pm   = QPixmap.fromImage(qimg).scaled(
+            LOUPE_SIZE, LOUPE_SIZE,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.FastTransformation,   # crisp pixels for precision
+        )
+
+        # Crosshair at the loupe centre marks the exact placement point
+        p = QPainter(pm)
+        pen = QPen(QColor(0, 220, 255), 1)
+        p.setPen(pen)
+        c = LOUPE_SIZE // 2
+        p.drawLine(c, c - 10, c, c + 10)
+        p.drawLine(c - 10, c, c + 10, c)
+        p.end()
+        self._loupe.setPixmap(pm)
+
+        # Position the loupe just above the cursor, clamped to the viewport
+        vp = self.viewport().rect()
+        lx = int(view_pos.x()) - LOUPE_SIZE // 2
+        ly = int(view_pos.y()) - LOUPE_SIZE - 20
+        if ly < 0:                              # not enough room above → go below
+            ly = int(view_pos.y()) + 20
+        lx = max(0, min(lx, vp.width()  - LOUPE_SIZE))
+        ly = max(0, min(ly, vp.height() - LOUPE_SIZE))
+        self._loupe.move(lx, ly)
+        self._loupe.show()
+        self._loupe.raise_()
+
+    def _hide_loupe(self):
+        self._loupe.hide()
 
     # ── Brush painting ────────────────────────────────────────────────
 

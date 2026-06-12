@@ -171,7 +171,6 @@ class MainWindow(QMainWindow):
         self.control_panel.sat_threshold_changed.connect(self._recompute_mortality)
         self.control_panel.val_threshold_changed.connect(self._recompute_mortality)
         self.control_panel.mortality_edit_started.connect(self._push_undo)
-        self.control_panel.approved.connect(self._approve_current)
         self.control_panel.train_requested.connect(self._train_and_autoprocess)
         self.control_panel.all_dead_requested.connect(self._fill_all_dead)
         self.control_panel.all_alive_requested.connect(self._fill_all_alive)
@@ -193,6 +192,20 @@ class MainWindow(QMainWindow):
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
         )
         right_layout.addWidget(self.stats_panel)
+
+        # Approve & Save — pinned below the measurements panel so it is always
+        # visible no matter how far the control panel above is scrolled.
+        self._approve_btn = QPushButton("✓  Approve & Save   [⌘↵]")
+        self._approve_btn.setMinimumHeight(40)
+        self._approve_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._approve_btn.setStyleSheet(
+            "QPushButton { background: #2a7a2a; color: white; font-weight: bold;"
+            " border-radius: 4px; }"
+            "QPushButton:hover { background: #3a9a3a; }"
+        )
+        self._approve_btn.setToolTip("Approve this image and save its measurements  (⌘ Return)")
+        self._approve_btn.clicked.connect(self._approve_current)
+        right_layout.addWidget(self._approve_btn)
 
         cols.addWidget(right, 20)
         root.addLayout(cols)
@@ -245,15 +258,38 @@ class MainWindow(QMainWindow):
         self._overlay_btn.toggled.connect(self._on_overlay_toggled)
         layout.addWidget(self._overlay_btn)
 
-        self._autozoom_btn = QPushButton("Auto-zoom Scale")
+        self._autozoom_btn = QPushButton("Auto-zoom to Scale")
         self._autozoom_btn.setCheckable(True)
-        self._autozoom_btn.setMinimumWidth(140)
+        self._autozoom_btn.setMinimumWidth(150)
         self._autozoom_btn.setToolTip(
-            "When on, the view zooms to fit the scale (with a 20% margin)\n"
+            "When on, the view zooms to fit the scale (with a margin)\n"
             "each time you move a scale handle."
         )
         self._autozoom_btn.toggled.connect(self.canvas.set_auto_zoom_scale)
+        self._autozoom_btn.setChecked(True)   # enabled by default
         layout.addWidget(self._autozoom_btn)
+
+        # Gear button reveals a hidden slider for the auto-zoom margin
+        self._buffer_btn = QPushButton("⚙")
+        self._buffer_btn.setCheckable(True)
+        self._buffer_btn.setFixedWidth(28)
+        self._buffer_btn.setToolTip("Adjust the auto-zoom margin around the scale")
+        self._buffer_btn.toggled.connect(self._on_buffer_toggle)
+        layout.addWidget(self._buffer_btn)
+
+        self._buffer_slider = QSlider(Qt.Orientation.Horizontal)
+        self._buffer_slider.setRange(0, 50)
+        self._buffer_slider.setValue(10)        # 10% margin by default
+        self._buffer_slider.setFixedWidth(80)
+        self._buffer_slider.setToolTip("Margin around the scale when auto-zooming")
+        self._buffer_slider.valueChanged.connect(self._on_buffer_changed)
+        self._buffer_slider.setVisible(False)
+        layout.addWidget(self._buffer_slider)
+
+        self._buffer_label = QLabel("10%")
+        self._buffer_label.setFixedWidth(34)
+        self._buffer_label.setVisible(False)
+        layout.addWidget(self._buffer_label)
 
         # Prevent any zoom-bar control from stealing keyboard focus from the canvas
         for w in bar.findChildren(QAbstractButton):
@@ -266,6 +302,14 @@ class MainWindow(QMainWindow):
     def _on_overlay_toggled(self, hidden: bool):
         self.canvas.set_overlay_visible(not hidden)
         self._overlay_btn.setText("Show Overlay" if hidden else "Hide Overlay")
+
+    def _on_buffer_toggle(self, shown: bool):
+        self._buffer_slider.setVisible(shown)
+        self._buffer_label.setVisible(shown)
+
+    def _on_buffer_changed(self, value: int):
+        self._buffer_label.setText(f"{value}%")
+        self.canvas.set_autozoom_buffer(value / 100.0)
 
     def _on_canvas_zoom_changed(self, pct: float):
         """Canvas emitted a new zoom level — update the bar without feedback loop."""

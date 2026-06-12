@@ -24,7 +24,6 @@ class ControlPanel(QWidget):
     clear_mask_requested = pyqtSignal()
     sat_threshold_changed = pyqtSignal(int)
     val_threshold_changed = pyqtSignal(int)
-    approved = pyqtSignal()
     train_requested = pyqtSignal()
     all_dead_requested = pyqtSignal()
     all_alive_requested = pyqtSignal()
@@ -48,16 +47,9 @@ class ControlPanel(QWidget):
         layout.addWidget(self._build_coral_group())
         layout.addWidget(self._build_mortality_group())
         layout.addWidget(self._build_notes_group())
-
-        self._approve_btn = QPushButton("✓  Approve & Save")
-        self._approve_btn.setMinimumHeight(38)
-        self._approve_btn.setStyleSheet(
-            "QPushButton { background: #2a7a2a; color: white; font-weight: bold;"
-            " border-radius: 4px; }"
-            "QPushButton:hover { background: #3a9a3a; }"
-        )
-        self._approve_btn.clicked.connect(self.approved.emit)
-        layout.addWidget(self._approve_btn)
+        # NOTE: the "Approve & Save" button lives in the main window, pinned
+        # below the measurements panel so it is always visible regardless of
+        # how far the control panel is scrolled.
 
         # Prevent buttons/sliders from stealing keyboard focus from the canvas.
         # The notes QTextEdit is deliberately excluded so typing still works.
