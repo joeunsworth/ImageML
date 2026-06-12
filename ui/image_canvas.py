@@ -57,6 +57,7 @@ class ImageCanvas(QGraphicsView):
     brush_size_changed   = pyqtSignal(int)                  # [ / ] adjusted brush size
     cover_changed        = pyqtSignal()                     # a cover point's label changed
     cover_aoi_changed    = pyqtSignal(object)               # drawn AOI shape dict (or None)
+    cover_focus_changed  = pyqtSignal(int, int)             # focused index, total (idx -1 = done)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -115,7 +116,8 @@ class ImageCanvas(QGraphicsView):
         self._cover_points: list[dict] = []          # {"x","y","label"}
         self._cover_label_colors: dict = {}           # name -> "#rrggbb"
         self._cover_active_label: str | None = None
-        self._cover_items: list = []                   # one dot item per point
+        self._cover_current: int = -1                  # point being classified (guided flow)
+        self._cover_items: list = []                   # ring items per point
         self._cover_aoi: dict | None = None            # drawn AOI shape
         self._aoi_item = None                          # AOI overlay item
         self._aoi_draw_shape: str | None = None        # "rect"/"circle" while drawing
@@ -177,6 +179,7 @@ class ImageCanvas(QGraphicsView):
         self._brush_cursor = None   # cleared by scene.clear(); rebuilt below
         # Cover items live in the scene, so scene.clear() removed them
         self._cover_items = []
+        self._cover_current = -1
         self._aoi_item = None
         self._aoi_draw_shape = None
         self._aoi_draw_start = None
@@ -674,13 +677,11 @@ class ImageCanvas(QGraphicsView):
             self._aoi_draw_start = scene_pos
             return
 
-        # Cover tool — assign the active label to the nearest cover point
+        # Cover tool — click a point to focus it (then classify via the palette)
         if self._tool == TOOL_COVER:
             idx = self._nearest_cover_point(scene_pos)
-            if idx is not None and self._cover_active_label:
-                self._cover_points[idx]["label"] = self._cover_active_label
-                self._redraw_cover_points()
-                self.cover_changed.emit()
+            if idx is not None:
+                self.focus_cover_point(idx)
             return
 
         # Measurement (ruler) tool — start a new measurement line
@@ -952,10 +953,44 @@ class ImageCanvas(QGraphicsView):
 
     def set_cover_points(self, points: list[dict]):
         self._cover_points = [dict(p) for p in points]
+        self._cover_current = -1
         self._redraw_cover_points()
 
     def get_cover_points(self) -> list[dict]:
         return [dict(p) for p in self._cover_points]
+
+    def focus_cover_point(self, idx: int):
+        """Highlight point *idx* and zoom the view in close on it."""
+        if not (0 <= idx < len(self._cover_points)):
+            self._cover_current = -1
+            self._redraw_cover_points()
+            self.cover_focus_changed.emit(-1, len(self._cover_points))
+            return
+        self._cover_current = idx
+        self._redraw_cover_points()
+        self._zoom_to_cover_point(idx)
+        self.cover_focus_changed.emit(idx, len(self._cover_points))
+
+    def classify_current(self, label: str):
+        """Assign *label* to the focused point, then advance to the next one."""
+        if not (0 <= self._cover_current < len(self._cover_points)):
+            return
+        self._cover_points[self._cover_current]["label"] = label
+        self.cover_changed.emit()
+        nxt = self._cover_current + 1
+        if nxt < len(self._cover_points):
+            self.focus_cover_point(nxt)
+        else:
+            self._cover_current = -1
+            self._redraw_cover_points()
+            self.cover_focus_changed.emit(-1, len(self._cover_points))  # sequence done
+
+    def _zoom_to_cover_point(self, idx: int):
+        p = self._cover_points[idx]
+        half = max(60, int(min(self._img_w, self._img_h) * 0.06))
+        rect = QRectF(p["x"] - half, p["y"] - half, half * 2, half * 2)
+        self.fitInView(rect, Qt.AspectRatioMode.KeepAspectRatio)
+        self._emit_zoom()
 
     def set_cover_aoi(self, shape: dict | None):
         self._cover_aoi = dict(shape) if shape else None
@@ -978,34 +1013,30 @@ class ImageCanvas(QGraphicsView):
         self._cover_items = []
         if self._bg_item is None:
             return
-        R = 6
-        for p in self._cover_points:
+        R = 9
+        for i, p in enumerate(self._cover_points):
             labeled = bool(p.get("label"))
-            fill = self._color_for_label(p.get("label")) if labeled else QColor(255, 255, 255)
+            color = self._color_for_label(p.get("label")) if labeled else QColor(255, 255, 255)
 
-            # White halo behind the dot — keeps it visible on dark backgrounds
-            halo = QGraphicsEllipseItem(-(R + 2), -(R + 2), (R + 2) * 2, (R + 2) * 2)
-            halo.setPos(p["x"], p["y"])
-            halo.setZValue(29)
-            halo.setFlag(QGraphicsEllipseItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
-            halo.setBrush(QBrush(QColor(255, 255, 255)))
-            hpen = QPen(QColor(0, 0, 0), 1)
-            hpen.setCosmetic(True)
-            halo.setPen(hpen)
-            self._scene.addItem(halo)
-            self._cover_items.append(halo)
+            def _ring(radius, qcolor, width, z):
+                item = QGraphicsEllipseItem(-radius, -radius, radius * 2, radius * 2)
+                item.setPos(p["x"], p["y"])
+                item.setZValue(z)
+                item.setFlag(QGraphicsEllipseItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+                item.setBrush(QBrush(Qt.BrushStyle.NoBrush))   # transparent centre
+                pen = QPen(qcolor, width)
+                pen.setCosmetic(True)
+                item.setPen(pen)
+                self._scene.addItem(item)
+                self._cover_items.append(item)
 
-            # Coloured dot with a dark border — keeps it visible on light backgrounds
-            dot = QGraphicsEllipseItem(-R, -R, R * 2, R * 2)
-            dot.setPos(p["x"], p["y"])
-            dot.setZValue(30)
-            dot.setFlag(QGraphicsEllipseItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
-            dot.setBrush(QBrush(fill))
-            pen = QPen(QColor(20, 20, 20), 1.5)
-            pen.setCosmetic(True)
-            dot.setPen(pen)
-            self._scene.addItem(dot)
-            self._cover_items.append(dot)
+            # Black outline behind a coloured ring; centre stays see-through
+            _ring(R, QColor(0, 0, 0), 4, 29)      # black outline
+            _ring(R, color, 2, 30)                # coloured ring
+
+            # Highlight the point currently being classified
+            if i == self._cover_current:
+                _ring(R + 5, QColor(255, 230, 0), 2, 31)
 
     def _redraw_aoi(self):
         if self._aoi_item is not None:

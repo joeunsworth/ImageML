@@ -187,6 +187,7 @@ class MainWindow(QMainWindow):
         self.control_panel.cover_label_selected.connect(self._on_cover_label_selected)
         self.canvas.cover_changed.connect(self._on_cover_changed)
         self.canvas.cover_aoi_changed.connect(self._on_cover_aoi_changed)
+        self.canvas.cover_focus_changed.connect(self._on_cover_focus_changed)
 
         # Wrap in a scroll area so the controls never get squished.
         # SetMinimumSize on the panel's layout ensures the scrollbar appears
@@ -787,9 +788,13 @@ class MainWindow(QMainWindow):
         state.cover_points = cover_engine.generate_points(aoi, n, layout)
         self.canvas.set_cover_points(state.cover_points)
         self._update_cover_summary()
-        self._status.showMessage(
-            f"Placed {len(state.cover_points)} cover points — pick a class, then click points."
-        )
+        if state.cover_points:
+            # Guided classification: zoom in on the first point; classifying it
+            # (via the class palette) auto-advances to the next.
+            self.canvas.set_tool(TOOL_COVER)
+            self.canvas.focus_cover_point(0)
+        else:
+            self._status.showMessage("No points placed.")
 
     def _begin_cover_aoi_draw(self):
         mode = self.cover_config.get("aoi_mode")
@@ -803,8 +808,16 @@ class MainWindow(QMainWindow):
             state.cover_aoi = shape
 
     def _on_cover_label_selected(self, name: str):
-        self.canvas.set_cover_active_label(name)
-        self.canvas.set_tool(TOOL_COVER)
+        # Classify the focused point and auto-advance to the next one
+        self.canvas.classify_current(name)
+
+    def _on_cover_focus_changed(self, idx: int, total: int):
+        if idx < 0:
+            self._status.showMessage(f"All {total} cover points classified.")
+        else:
+            self._status.showMessage(
+                f"Cover point {idx + 1} / {total} — click its class to label and advance."
+            )
 
     def _on_cover_changed(self):
         state = self._current_state()

@@ -337,7 +337,7 @@ class ControlPanel(QWidget):
         self._generate_btn.clicked.connect(self.cover_generate_requested.emit)
         layout.addWidget(self._generate_btn)
 
-        layout.addWidget(QLabel("Class (then click points to assign):"))
+        layout.addWidget(QLabel("Click a class to label the\nhighlighted point (auto-advances):"))
         self._cover_palette = QWidget()
         self._palette_layout = QVBoxLayout(self._cover_palette)
         self._palette_layout.setContentsMargins(0, 0, 0, 0)
@@ -375,13 +375,12 @@ class ControlPanel(QWidget):
             btn.deleteLater()
         for lbl in labels:
             btn = QPushButton(lbl["name"])
-            btn.setCheckable(True)
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.setStyleSheet(
-                f"QPushButton {{ text-align:left; padding:3px 6px;"
+                f"QPushButton {{ text-align:left; padding:4px 6px;"
                 f" border:1px solid #555; border-radius:3px;"
-                f" border-left:10px solid {lbl['color']}; }}"
-                f"QPushButton:checked {{ background:#3a5a7a; color:white; }}"
+                f" border-left:12px solid {lbl['color']}; }}"
+                f"QPushButton:hover {{ background:#3a5a7a; color:white; }}"
             )
             self._cover_label_group.addButton(btn)
             self._palette_layout.addWidget(btn)
