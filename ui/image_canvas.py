@@ -18,6 +18,7 @@ TOOL_BRUSH_ERASE = "brush_erase"
 TOOL_BRUSH_DEAD = "brush_dead"
 TOOL_BRUSH_ALIVE = "brush_alive"
 TOOL_MEASURE = "measure"
+TOOL_COVER = "cover"          # assign the active class label to cover points
 
 # Scale reference modes
 SCALE_RING = "ring"
@@ -54,6 +55,8 @@ class ImageCanvas(QGraphicsView):
     zoom_changed         = pyqtSignal(float)                # zoom % of fit-to-view
     tool_requested       = pyqtSignal(str)                  # keyboard shortcut requested tool change
     brush_size_changed   = pyqtSignal(int)                  # [ / ] adjusted brush size
+    cover_changed        = pyqtSignal()                     # a cover point's label changed
+    cover_aoi_changed    = pyqtSignal(object)               # drawn AOI shape dict (or None)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -107,6 +110,16 @@ class ImageCanvas(QGraphicsView):
         # buffer) after a scale handle is moved. Enabled by default.
         self._auto_zoom_scale = True
         self._autozoom_buffer = 0.10   # fraction of the scale's size, per side
+
+        # Benthic cover point-count state
+        self._cover_points: list[dict] = []          # {"x","y","label"}
+        self._cover_label_colors: dict = {}           # name -> "#rrggbb"
+        self._cover_active_label: str | None = None
+        self._cover_items: list = []                   # one dot item per point
+        self._cover_aoi: dict | None = None            # drawn AOI shape
+        self._aoi_item = None                          # AOI overlay item
+        self._aoi_draw_shape: str | None = None        # "rect"/"circle" while drawing
+        self._aoi_draw_start: QPointF | None = None
 
         # Magnifier loupe (child of the viewport so it draws over the scene)
         self._loupe = QLabel(self.viewport())
@@ -162,6 +175,11 @@ class ImageCanvas(QGraphicsView):
         self._scene.clear()
         self._sam_point_items.clear()
         self._brush_cursor = None   # cleared by scene.clear(); rebuilt below
+        # Cover items live in the scene, so scene.clear() removed them
+        self._cover_items = []
+        self._aoi_item = None
+        self._aoi_draw_shape = None
+        self._aoi_draw_start = None
 
         # Background
         self._bg_item = self._scene.addPixmap(self._bgr_to_pixmap(image_bgr))
@@ -368,7 +386,7 @@ class ImageCanvas(QGraphicsView):
         self._tool = tool
         if tool in _BRUSH_TOOLS:
             self.setCursor(QCursor(Qt.CursorShape.BlankCursor))
-        elif tool in (TOOL_SAM_POS, TOOL_SAM_NEG, TOOL_MEASURE):
+        elif tool in (TOOL_SAM_POS, TOOL_SAM_NEG, TOOL_MEASURE, TOOL_COVER):
             self.setCursor(QCursor(Qt.CursorShape.CrossCursor))
             if self._brush_cursor:
                 self._brush_cursor.setVisible(False)
@@ -579,7 +597,7 @@ class ImageCanvas(QGraphicsView):
     def _restore_cursor(self):
         if self._tool in _BRUSH_TOOLS:
             self.setCursor(QCursor(Qt.CursorShape.BlankCursor))
-        elif self._tool in (TOOL_SAM_POS, TOOL_SAM_NEG, TOOL_MEASURE):
+        elif self._tool in (TOOL_SAM_POS, TOOL_SAM_NEG, TOOL_MEASURE, TOOL_COVER):
             self.setCursor(QCursor(Qt.CursorShape.CrossCursor))
         else:
             self.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
@@ -651,6 +669,20 @@ class ImageCanvas(QGraphicsView):
 
         scene_pos = self.mapToScene(event.position().toPoint())
 
+        # AOI drawing takes precedence over everything else
+        if self._aoi_draw_shape is not None:
+            self._aoi_draw_start = scene_pos
+            return
+
+        # Cover tool — assign the active label to the nearest cover point
+        if self._tool == TOOL_COVER:
+            idx = self._nearest_cover_point(scene_pos)
+            if idx is not None and self._cover_active_label:
+                self._cover_points[idx]["label"] = self._cover_active_label
+                self._redraw_cover_points()
+                self.cover_changed.emit()
+            return
+
         # Measurement (ruler) tool — start a new measurement line
         if self._tool == TOOL_MEASURE:
             self._measuring     = True
@@ -709,6 +741,12 @@ class ImageCanvas(QGraphicsView):
             self.verticalScrollBar().setValue(
                 self.verticalScrollBar().value() - delta.y()
             )
+            return
+
+        # Live preview while drawing an AOI rectangle/circle
+        if self._aoi_draw_shape is not None and self._aoi_draw_start is not None:
+            self._cover_aoi = self._aoi_shape_from_drag(self._aoi_draw_start, scene_pos)
+            self._redraw_aoi()
             return
 
         if self._measuring:
@@ -772,6 +810,18 @@ class ImageCanvas(QGraphicsView):
                 self._restore_cursor()
             else:
                 self.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
+            return
+
+        # Finish drawing an AOI shape
+        if self._aoi_draw_shape is not None:
+            if self._aoi_draw_start is not None:
+                scene_pos = self.mapToScene(event.position().toPoint())
+                self._cover_aoi = self._aoi_shape_from_drag(self._aoi_draw_start, scene_pos)
+                self._redraw_aoi()
+                self.cover_aoi_changed.emit(self._cover_aoi)
+            self._aoi_draw_shape = None
+            self._aoi_draw_start = None
+            self._restore_cursor()
             return
 
         if self._measuring:
@@ -889,6 +939,108 @@ class ImageCanvas(QGraphicsView):
 
     def _hide_loupe(self):
         self._loupe.hide()
+
+    # ── Benthic cover ─────────────────────────────────────────────────
+
+    def set_cover_labels(self, labels: list[dict]):
+        """labels: list of {"name","color"} dicts."""
+        self._cover_label_colors = {l["name"]: l["color"] for l in labels}
+        self._redraw_cover_points()
+
+    def set_cover_active_label(self, name: str | None):
+        self._cover_active_label = name
+
+    def set_cover_points(self, points: list[dict]):
+        self._cover_points = [dict(p) for p in points]
+        self._redraw_cover_points()
+
+    def get_cover_points(self) -> list[dict]:
+        return [dict(p) for p in self._cover_points]
+
+    def set_cover_aoi(self, shape: dict | None):
+        self._cover_aoi = dict(shape) if shape else None
+        self._redraw_aoi()
+
+    def begin_aoi_draw(self, shape: str):
+        """Enter a one-shot mode where the next drag defines an AOI rect/circle."""
+        self._aoi_draw_shape = shape if shape in ("rect", "circle") else None
+        if self._aoi_draw_shape:
+            self.setCursor(QCursor(Qt.CursorShape.CrossCursor))
+
+    def _color_for_label(self, name: str | None) -> QColor:
+        if name and name in self._cover_label_colors:
+            return QColor(self._cover_label_colors[name])
+        return QColor(210, 210, 210)   # unclassified
+
+    def _redraw_cover_points(self):
+        for item in self._cover_items:
+            self._scene.removeItem(item)
+        self._cover_items = []
+        if self._bg_item is None:
+            return
+        R = 6
+        for p in self._cover_points:
+            labeled = bool(p.get("label"))
+            color = self._color_for_label(p.get("label"))
+            item = QGraphicsEllipseItem(-R, -R, R * 2, R * 2)
+            item.setPos(p["x"], p["y"])
+            item.setZValue(30)
+            item.setFlag(QGraphicsEllipseItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+            item.setBrush(QBrush(color) if labeled else QBrush(Qt.BrushStyle.NoBrush))
+            pen = QPen(QColor(0, 0, 0) if labeled else color, 2)
+            pen.setCosmetic(True)
+            item.setPen(pen)
+            self._scene.addItem(item)
+            self._cover_items.append(item)
+
+    def _redraw_aoi(self):
+        if self._aoi_item is not None:
+            self._scene.removeItem(self._aoi_item)
+            self._aoi_item = None
+        if not self._cover_aoi or self._bg_item is None:
+            return
+        pen = QPen(QColor(0, 220, 255), 2)
+        pen.setCosmetic(True)
+        pen.setStyle(Qt.PenStyle.DashLine)
+        s = self._cover_aoi
+        if s.get("type") == "rect":
+            x0, x1 = sorted((s["x0"], s["x1"]))
+            y0, y1 = sorted((s["y0"], s["y1"]))
+            item = QGraphicsRectItem(x0, y0, x1 - x0, y1 - y0)
+        elif s.get("type") == "circle":
+            item = QGraphicsEllipseItem(s["cx"] - s["r"], s["cy"] - s["r"],
+                                        s["r"] * 2, s["r"] * 2)
+        else:
+            return
+        item.setZValue(18)
+        item.setPen(pen)
+        item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+        self._scene.addItem(item)
+        self._aoi_item = item
+
+    def _nearest_cover_point(self, scene_pos: QPointF) -> int | None:
+        if not self._cover_points:
+            return None
+        view_scale = self.transform().m11()
+        thresh = 14 / view_scale if view_scale > 0 else 14
+        best, best_d = None, thresh
+        for i, p in enumerate(self._cover_points):
+            d = math.hypot(scene_pos.x() - p["x"], scene_pos.y() - p["y"])
+            if d <= best_d:
+                best, best_d = i, d
+        return best
+
+    def _aoi_shape_from_drag(self, start: QPointF, end: QPointF) -> dict:
+        """Build an AOI shape dict from a drag, clamped to the image bounds."""
+        x0 = max(0.0, min(start.x(), self._img_w))
+        y0 = max(0.0, min(start.y(), self._img_h))
+        x1 = max(0.0, min(end.x(),   self._img_w))
+        y1 = max(0.0, min(end.y(),   self._img_h))
+        if self._aoi_draw_shape == "circle":
+            cx, cy = x0, y0
+            r = math.hypot(x1 - x0, y1 - y0)
+            return {"type": "circle", "cx": cx, "cy": cy, "r": r}
+        return {"type": "rect", "x0": x0, "y0": y0, "x1": x1, "y1": y1}
 
     # ── Brush painting ────────────────────────────────────────────────
 

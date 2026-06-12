@@ -19,6 +19,28 @@ from pathlib import Path
 
 SESSION_FILE        = "imagek_session.npz"
 BATCH_SETTINGS_FILE = "imagek_batch.json"
+COVER_CONFIG_FILE   = "imagek_cover.json"
+
+
+def save_cover_config(output_dir: Path, config: dict):
+    """Persist the benthic-cover configuration (labels, point count, layout, AOI)."""
+    try:
+        with open(output_dir / COVER_CONFIG_FILE, "w") as f:
+            json.dump(config, f, indent=2)
+    except OSError:
+        pass
+
+
+def load_cover_config(output_dir: Path) -> dict | None:
+    """Return the saved cover configuration for *output_dir*, or None if absent."""
+    path = output_dir / COVER_CONFIG_FILE
+    if not path.exists():
+        return None
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
 
 
 def save_batch_settings(output_dir: Path, scale_type: str, scale_length_mm: float):
@@ -66,6 +88,7 @@ def save_session(states, output_dir: Path):
             "is_auto_processed": s.is_auto_processed,
             "sam_points":      s.sam_points,
             "cover_points":    s.cover_points,
+            "cover_aoi":       s.cover_aoi,
         })
         if s.mask_footprint is not None:
             arrays[f"footprint_{i}"] = s.mask_footprint.astype(np.uint8)
@@ -115,6 +138,7 @@ def load_session(states, output_dir: Path) -> int:
         state.is_auto_processed = entry["is_auto_processed"]
         state.sam_points      = [tuple(p) for p in entry["sam_points"]]
         state.cover_points    = [dict(p) for p in entry.get("cover_points", [])]
+        state.cover_aoi       = entry.get("cover_aoi")
 
         fp_key   = f"footprint_{i}"
         dead_key = f"dead_{i}"

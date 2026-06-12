@@ -18,6 +18,11 @@ LAYOUT_GRID       = "grid"         # regular grid
 # Area-of-interest modes
 AOI_WHOLE         = "whole"          # the entire image
 AOI_RING_TO_CORAL = "ring_to_coral"  # inside the scale ring, outside the coral mask
+AOI_RECT          = "rect"           # a user-drawn rectangle
+AOI_CIRCLE        = "circle"         # a user-drawn circle
+
+# Modes that require the user to draw a shape (stored in state.cover_aoi)
+AOI_DRAWN = (AOI_RECT, AOI_CIRCLE)
 
 # Default editable label set (name + display colour)
 DEFAULT_LABELS = [
@@ -60,6 +65,26 @@ def compute_aoi(state, mode: str) -> np.ndarray:
         if state.mask_footprint is not None:
             aoi = aoi & ~state.mask_footprint.astype(bool)
         return aoi
+
+    shape = state.cover_aoi
+    if mode == AOI_RECT and shape and shape.get("type") == "rect":
+        x0 = int(max(0, min(shape["x0"], shape["x1"])))
+        x1 = int(min(w, max(shape["x0"], shape["x1"])))
+        y0 = int(max(0, min(shape["y0"], shape["y1"])))
+        y1 = int(min(h, max(shape["y0"], shape["y1"])))
+        aoi = np.zeros((h, w), dtype=bool)
+        aoi[y0:y1, x0:x1] = True
+        return aoi
+
+    if mode == AOI_CIRCLE and shape and shape.get("type") == "circle":
+        yy, xx = np.ogrid[:h, :w]
+        aoi = ((xx - shape["cx"]) ** 2 + (yy - shape["cy"]) ** 2
+               <= shape["r"] ** 2)
+        return aoi
+
+    # Drawn mode selected but no shape drawn yet → nothing eligible
+    if mode in AOI_DRAWN:
+        return np.zeros((h, w), dtype=bool)
 
     return np.ones((h, w), dtype=bool)
 

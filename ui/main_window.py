@@ -27,8 +27,14 @@ from core.measurements import (
 from core.scale_detector import detect_scale_circle
 from core.coral_segmenter import CoralSegmenter
 from core.experiment_trainer import ExperimentTrainer
-from core.session_store import save_session, load_session, save_batch_settings
-from utils.csv_writer import CSVWriter
+from core.session_store import (
+    save_session, load_session, save_batch_settings,
+    save_cover_config, load_cover_config,
+)
+from core import cover as cover_engine
+from core.cover import DEFAULT_COVER_CONFIG, AOI_RECT, AOI_CIRCLE
+from utils.csv_writer import CSVWriter, CoverCSVWriter
+from ui.image_canvas import TOOL_COVER
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +92,9 @@ class MainWindow(QMainWindow):
         self.current_index = 0
         self.output_dir: Path | None = None
         self.csv_writer: CSVWriter | None = None
+        self.cover_csv: CoverCSVWriter | None = None
+        self.cover_config: dict = {k: (list(v) if isinstance(v, list) else v)
+                                   for k, v in DEFAULT_COVER_CONFIG.items()}
         self.segmenter: CoralSegmenter | None = None
 
         self._sam_image_worker: SAMImageWorker | None = None
@@ -174,6 +183,12 @@ class MainWindow(QMainWindow):
         self.control_panel.train_requested.connect(self._train_and_autoprocess)
         self.control_panel.all_dead_requested.connect(self._fill_all_dead)
         self.control_panel.all_alive_requested.connect(self._fill_all_alive)
+        self.control_panel.cover_generate_requested.connect(self._generate_cover_points)
+        self.control_panel.cover_aoi_mode_changed.connect(self._on_cover_aoi_mode_changed)
+        self.control_panel.cover_draw_aoi_requested.connect(self._begin_cover_aoi_draw)
+        self.control_panel.cover_label_selected.connect(self._on_cover_label_selected)
+        self.canvas.cover_changed.connect(self._on_cover_changed)
+        self.canvas.cover_aoi_changed.connect(self._on_cover_aoi_changed)
 
         # Wrap in a scroll area so the controls never get squished.
         # SetMinimumSize on the panel's layout ensures the scrollbar appears
@@ -420,6 +435,19 @@ class MainWindow(QMainWindow):
         # Remember the chosen scale settings so a future reopen can pre-fill them
         save_batch_settings(self.output_dir, scale_type, diameter_mm)
 
+        # Cover configuration: restore saved or fall back to defaults, then
+        # apply it to the controls/canvas and open the cover CSV.
+        saved_cover = load_cover_config(self.output_dir)
+        self.cover_config = saved_cover or {
+            k: (list(v) if isinstance(v, list) else v)
+            for k, v in DEFAULT_COVER_CONFIG.items()
+        }
+        save_cover_config(self.output_dir, self.cover_config)
+        self.control_panel.set_cover_config(self.cover_config)
+        self.canvas.set_cover_labels(self.cover_config["labels"])
+        label_names = [l["name"] for l in self.cover_config["labels"]]
+        self.cover_csv = CoverCSVWriter(self.output_dir / "cover.csv", label_names)
+
         # Reset ML model for the new batch, then try to load a saved one
         self.trainer.reset()
         model_path = self.output_dir / "imagek_model.pth"
@@ -518,6 +546,11 @@ class MainWindow(QMainWindow):
         self.canvas.clear_sam_points()
         for x, y, lbl in state.sam_points:
             self.canvas.add_sam_point_visual(x, y, lbl)
+
+        # Restore benthic-cover points + AOI
+        self.canvas.set_cover_aoi(state.cover_aoi)
+        self.canvas.set_cover_points(state.cover_points)
+        self._update_cover_summary()
 
         self.control_panel.set_notes(state.notes)
         # Default to "add coral point" so the user can click immediately
@@ -734,6 +767,77 @@ class MainWindow(QMainWindow):
         self._update_stats()
 
     # ------------------------------------------------------------------
+    # Benthic cover
+    # ------------------------------------------------------------------
+
+    def _generate_cover_points(self):
+        state = self._current_state()
+        if state is None:
+            return
+        n, layout, aoi_mode = self.control_panel.cover_settings()
+        self.cover_config.update(n_points=n, layout=layout, aoi_mode=aoi_mode)
+        if self.output_dir:
+            save_cover_config(self.output_dir, self.cover_config)
+
+        aoi = cover_engine.compute_aoi(state, aoi_mode)
+        if not aoi.any():
+            QMessageBox.information(
+                self, "No area of interest",
+                "The selected area is empty. For a rectangle or circle, click "
+                "\"Draw AOI on image\" and drag out the region first.",
+            )
+            return
+
+        state.cover_points = cover_engine.generate_points(aoi, n, layout)
+        self.canvas.set_cover_points(state.cover_points)
+        self._update_cover_summary()
+        self._status.showMessage(
+            f"Placed {len(state.cover_points)} cover points — pick a class, then click points."
+        )
+
+    def _on_cover_aoi_mode_changed(self, mode: str):
+        self.cover_config["aoi_mode"] = mode
+
+    def _begin_cover_aoi_draw(self):
+        mode = self.cover_config.get("aoi_mode")
+        shape = "circle" if mode == AOI_CIRCLE else "rect"
+        self.canvas.begin_aoi_draw(shape)
+        self._status.showMessage(f"Drag on the image to draw the {shape} area of interest.")
+
+    def _on_cover_aoi_changed(self, shape):
+        state = self._current_state()
+        if state:
+            state.cover_aoi = shape
+
+    def _on_cover_label_selected(self, name: str):
+        self.canvas.set_cover_active_label(name)
+        self.canvas.set_tool(TOOL_COVER)
+
+    def _on_cover_changed(self):
+        state = self._current_state()
+        if state:
+            state.cover_points = self.canvas.get_cover_points()
+            self._update_cover_summary()
+
+    def _update_cover_summary(self):
+        state = self._current_state()
+        if state is None:
+            return
+        names = [l["name"] for l in self.cover_config["labels"]]
+        counts, classified, total, percents = cover_engine.cover_stats(
+            state.cover_points, names
+        )
+        if total == 0:
+            self.control_panel.update_cover_summary("No points yet.")
+            return
+        top = sorted(
+            ((percents[n], n) for n in names if counts[n] > 0), reverse=True
+        )[:4]
+        lines = [f"{classified}/{total} points classified"]
+        lines += [f"• {name}: {pct:.0f}%" for pct, name in top]
+        self.control_panel.update_cover_summary("\n".join(lines))
+
+    # ------------------------------------------------------------------
     # Approval & saving
     # ------------------------------------------------------------------
 
@@ -771,6 +875,17 @@ class MainWindow(QMainWindow):
         m = compute_measurements(state)
         if m and self.csv_writer:
             self.csv_writer.write_row(state, m)
+
+        # Write benthic-cover CSV row if points were classified
+        if self.cover_csv and state.cover_points:
+            names = [l["name"] for l in self.cover_config["labels"]]
+            counts, classified, total, percents = cover_engine.cover_stats(
+                state.cover_points, names
+            )
+            self.cover_csv.write_row(
+                state.image_path.name, self.cover_config.get("aoi_mode", "whole"),
+                counts, classified, total, percents,
+            )
 
         # Persist session state so it survives crashes / re-opens
         save_session(self.states, self.output_dir)
@@ -924,6 +1039,7 @@ class MainWindow(QMainWindow):
         fp, dead = self.canvas.get_mask()
         state.mask_footprint = fp
         state.mask_dead = dead
+        state.cover_points = self.canvas.get_cover_points()
         state.notes = self.control_panel.get_notes()
 
     def _update_nav(self):

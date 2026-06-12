@@ -2,6 +2,7 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGroupBox, QPushButton,
     QRadioButton, QButtonGroup, QSlider, QLabel, QTextEdit, QSpacerItem,
     QSizePolicy, QLayout, QAbstractButton, QAbstractSlider, QFrame,
+    QComboBox, QSpinBox,
 )
 from PyQt6.QtCore import Qt, pyqtSignal
 
@@ -9,6 +10,10 @@ from ui.image_canvas import (
     TOOL_NONE, TOOL_SAM_POS, TOOL_SAM_NEG,
     TOOL_BRUSH_ADD, TOOL_BRUSH_ERASE, TOOL_BRUSH_DEAD, TOOL_BRUSH_ALIVE,
     TOOL_MEASURE,
+)
+from core.cover import (
+    AOI_WHOLE, AOI_RING_TO_CORAL, AOI_RECT, AOI_CIRCLE, AOI_DRAWN,
+    LAYOUT_RANDOM, LAYOUT_STRATIFIED, LAYOUT_GRID,
 )
 
 SAT_DEFAULT = 40
@@ -28,6 +33,10 @@ class ControlPanel(QWidget):
     all_dead_requested = pyqtSignal()
     all_alive_requested = pyqtSignal()
     mortality_edit_started = pyqtSignal()   # slider pressed — snapshot for undo
+    cover_generate_requested = pyqtSignal()
+    cover_aoi_mode_changed = pyqtSignal(str)
+    cover_draw_aoi_requested = pyqtSignal()
+    cover_label_selected = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -46,6 +55,7 @@ class ControlPanel(QWidget):
         layout.addWidget(self._build_scale_group())
         layout.addWidget(self._build_coral_group())
         layout.addWidget(self._build_mortality_group())
+        layout.addWidget(self._build_cover_group())
         layout.addWidget(self._build_notes_group())
         # NOTE: the "Approve & Save" button lives in the main window, pinned
         # below the measurements panel so it is always visible regardless of
@@ -311,6 +321,116 @@ class ControlPanel(QWidget):
 
         group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         return group
+
+    # ── Benthic cover ─────────────────────────────────────────────────
+
+    def _build_cover_group(self) -> QGroupBox:
+        group = QGroupBox("Benthic Cover (optional)")
+        layout = QVBoxLayout(group)
+        layout.setSpacing(6)
+
+        # Area of interest
+        aoi_row = QHBoxLayout()
+        aoi_row.addWidget(QLabel("Area:"))
+        self._aoi_combo = QComboBox()
+        self._aoi_combo.addItem("Whole image", AOI_WHOLE)
+        self._aoi_combo.addItem("Inside ring, outside coral", AOI_RING_TO_CORAL)
+        self._aoi_combo.addItem("Rectangle", AOI_RECT)
+        self._aoi_combo.addItem("Circle", AOI_CIRCLE)
+        self._aoi_combo.currentIndexChanged.connect(self._on_aoi_mode_changed)
+        aoi_row.addWidget(self._aoi_combo)
+        layout.addLayout(aoi_row)
+
+        self._draw_aoi_btn = QPushButton("Draw AOI on image")
+        self._draw_aoi_btn.setEnabled(False)
+        self._draw_aoi_btn.clicked.connect(self.cover_draw_aoi_requested.emit)
+        layout.addWidget(self._draw_aoi_btn)
+
+        # Points + layout
+        pts_row = QHBoxLayout()
+        pts_row.addWidget(QLabel("Points:"))
+        self._npts_spin = QSpinBox()
+        self._npts_spin.setRange(5, 1000)
+        self._npts_spin.setValue(50)
+        pts_row.addWidget(self._npts_spin)
+        pts_row.addWidget(QLabel("Layout:"))
+        self._layout_combo = QComboBox()
+        self._layout_combo.addItem("Stratified", LAYOUT_STRATIFIED)
+        self._layout_combo.addItem("Random", LAYOUT_RANDOM)
+        self._layout_combo.addItem("Grid", LAYOUT_GRID)
+        pts_row.addWidget(self._layout_combo)
+        layout.addLayout(pts_row)
+
+        self._generate_btn = QPushButton("Generate Points")
+        self._generate_btn.clicked.connect(self.cover_generate_requested.emit)
+        layout.addWidget(self._generate_btn)
+
+        layout.addWidget(QLabel("Class (then click points to assign):"))
+        self._cover_palette = QWidget()
+        self._palette_layout = QVBoxLayout(self._cover_palette)
+        self._palette_layout.setContentsMargins(0, 0, 0, 0)
+        self._palette_layout.setSpacing(2)
+        self._cover_label_group = QButtonGroup(self)
+        self._cover_label_group.buttonClicked.connect(self._on_cover_label_clicked)
+        layout.addWidget(self._cover_palette)
+
+        self._cover_summary = QLabel("No points yet.")
+        self._cover_summary.setWordWrap(True)
+        self._cover_summary.setStyleSheet("color:#aaa; font-size:11px;")
+        layout.addWidget(self._cover_summary)
+
+        group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        return group
+
+    def _on_aoi_mode_changed(self):
+        mode = self._aoi_combo.currentData()
+        self._draw_aoi_btn.setEnabled(mode in AOI_DRAWN)
+        self.cover_aoi_mode_changed.emit(mode)
+
+    def _on_cover_label_clicked(self, button):
+        self.cover_label_selected.emit(button.text())
+
+    def set_cover_labels(self, labels: list[dict]):
+        """Rebuild the class palette from a list of {"name","color"} dicts."""
+        for btn in list(self._cover_label_group.buttons()):
+            self._cover_label_group.removeButton(btn)
+            btn.deleteLater()
+        for lbl in labels:
+            btn = QPushButton(lbl["name"])
+            btn.setCheckable(True)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setStyleSheet(
+                f"QPushButton {{ text-align:left; padding:3px 6px;"
+                f" border:1px solid #555; border-radius:3px;"
+                f" border-left:10px solid {lbl['color']}; }}"
+                f"QPushButton:checked {{ background:#3a5a7a; color:white; }}"
+            )
+            self._cover_label_group.addButton(btn)
+            self._palette_layout.addWidget(btn)
+
+    def set_cover_config(self, config: dict):
+        """Apply a saved cover configuration to the controls."""
+        self._npts_spin.setValue(int(config.get("n_points", 50)))
+        li = self._layout_combo.findData(config.get("layout", LAYOUT_STRATIFIED))
+        if li >= 0:
+            self._layout_combo.setCurrentIndex(li)
+        ai = self._aoi_combo.findData(config.get("aoi_mode", AOI_WHOLE))
+        if ai >= 0:
+            self._aoi_combo.setCurrentIndex(ai)
+        self.set_cover_labels(config.get("labels", []))
+
+    def cover_settings(self) -> tuple[int, str, str]:
+        """Return (n_points, layout, aoi_mode) from the controls."""
+        return (self._npts_spin.value(),
+                self._layout_combo.currentData(),
+                self._aoi_combo.currentData())
+
+    def selected_cover_label(self) -> str | None:
+        btn = self._cover_label_group.checkedButton()
+        return btn.text() if btn else None
+
+    def update_cover_summary(self, text: str):
+        self._cover_summary.setText(text)
 
     # ── Notes ─────────────────────────────────────────────────────────
 

@@ -41,6 +41,9 @@ class ImageState:
 
     # Benthic cover point-count: list of {"x": int, "y": int, "label": str|None}
     cover_points: list = field(default_factory=list)
+    # Drawn AOI shape: {"type":"rect","x0","y0","x1","y1"} or
+    #                  {"type":"circle","cx","cy","r"} or None
+    cover_aoi: Optional[dict] = None
 
     approved: bool = False
     notes: str = ""
