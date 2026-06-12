@@ -37,6 +37,7 @@ DEFAULT_LABELS = [
 ]
 
 DEFAULT_COVER_CONFIG = {
+    "enabled":   False,
     "n_points":  50,
     "layout":    LAYOUT_STRATIFIED,
     "aoi_mode":  AOI_WHOLE,

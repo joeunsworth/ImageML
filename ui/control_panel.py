@@ -2,7 +2,6 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGroupBox, QPushButton,
     QRadioButton, QButtonGroup, QSlider, QLabel, QTextEdit, QSpacerItem,
     QSizePolicy, QLayout, QAbstractButton, QAbstractSlider, QFrame,
-    QComboBox, QSpinBox,
 )
 from PyQt6.QtCore import Qt, pyqtSignal
 
@@ -11,10 +10,7 @@ from ui.image_canvas import (
     TOOL_BRUSH_ADD, TOOL_BRUSH_ERASE, TOOL_BRUSH_DEAD, TOOL_BRUSH_ALIVE,
     TOOL_MEASURE,
 )
-from core.cover import (
-    AOI_WHOLE, AOI_RING_TO_CORAL, AOI_RECT, AOI_CIRCLE, AOI_DRAWN,
-    LAYOUT_RANDOM, LAYOUT_STRATIFIED, LAYOUT_GRID,
-)
+from core.cover import AOI_WHOLE, AOI_DRAWN
 
 SAT_DEFAULT = 40
 VAL_DEFAULT = 180
@@ -34,7 +30,6 @@ class ControlPanel(QWidget):
     all_alive_requested = pyqtSignal()
     mortality_edit_started = pyqtSignal()   # slider pressed — snapshot for undo
     cover_generate_requested = pyqtSignal()
-    cover_aoi_mode_changed = pyqtSignal(str)
     cover_draw_aoi_requested = pyqtSignal()
     cover_label_selected = pyqtSignal(str)
 
@@ -325,41 +320,18 @@ class ControlPanel(QWidget):
     # ── Benthic cover ─────────────────────────────────────────────────
 
     def _build_cover_group(self) -> QGroupBox:
-        group = QGroupBox("Benthic Cover (optional)")
-        layout = QVBoxLayout(group)
+        # Point count, layout, and AOI mode are configured in batch settings;
+        # this panel handles per-image actions: drawing the AOI, generating
+        # points, and classifying them.
+        self._cover_group = QGroupBox("Benthic Cover")
+        layout = QVBoxLayout(self._cover_group)
         layout.setSpacing(6)
-
-        # Area of interest
-        aoi_row = QHBoxLayout()
-        aoi_row.addWidget(QLabel("Area:"))
-        self._aoi_combo = QComboBox()
-        self._aoi_combo.addItem("Whole image", AOI_WHOLE)
-        self._aoi_combo.addItem("Inside ring, outside coral", AOI_RING_TO_CORAL)
-        self._aoi_combo.addItem("Rectangle", AOI_RECT)
-        self._aoi_combo.addItem("Circle", AOI_CIRCLE)
-        self._aoi_combo.currentIndexChanged.connect(self._on_aoi_mode_changed)
-        aoi_row.addWidget(self._aoi_combo)
-        layout.addLayout(aoi_row)
 
         self._draw_aoi_btn = QPushButton("Draw AOI on image")
         self._draw_aoi_btn.setEnabled(False)
+        self._draw_aoi_btn.setVisible(False)
         self._draw_aoi_btn.clicked.connect(self.cover_draw_aoi_requested.emit)
         layout.addWidget(self._draw_aoi_btn)
-
-        # Points + layout
-        pts_row = QHBoxLayout()
-        pts_row.addWidget(QLabel("Points:"))
-        self._npts_spin = QSpinBox()
-        self._npts_spin.setRange(5, 1000)
-        self._npts_spin.setValue(50)
-        pts_row.addWidget(self._npts_spin)
-        pts_row.addWidget(QLabel("Layout:"))
-        self._layout_combo = QComboBox()
-        self._layout_combo.addItem("Stratified", LAYOUT_STRATIFIED)
-        self._layout_combo.addItem("Random", LAYOUT_RANDOM)
-        self._layout_combo.addItem("Grid", LAYOUT_GRID)
-        pts_row.addWidget(self._layout_combo)
-        layout.addLayout(pts_row)
 
         self._generate_btn = QPushButton("Generate Points")
         self._generate_btn.clicked.connect(self.cover_generate_requested.emit)
@@ -379,16 +351,22 @@ class ControlPanel(QWidget):
         self._cover_summary.setStyleSheet("color:#aaa; font-size:11px;")
         layout.addWidget(self._cover_summary)
 
-        group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        return group
-
-    def _on_aoi_mode_changed(self):
-        mode = self._aoi_combo.currentData()
-        self._draw_aoi_btn.setEnabled(mode in AOI_DRAWN)
-        self.cover_aoi_mode_changed.emit(mode)
+        self._cover_group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self._cover_group.setVisible(False)   # hidden until enabled for the batch
+        return self._cover_group
 
     def _on_cover_label_clicked(self, button):
         self.cover_label_selected.emit(button.text())
+
+    def set_cover_enabled(self, enabled: bool):
+        """Show or hide the whole benthic-cover group for this batch."""
+        self._cover_group.setVisible(enabled)
+
+    def set_cover_aoi_mode(self, mode: str):
+        """The Draw-AOI button only applies to rectangle/circle modes."""
+        drawable = mode in AOI_DRAWN
+        self._draw_aoi_btn.setVisible(drawable)
+        self._draw_aoi_btn.setEnabled(drawable)
 
     def set_cover_labels(self, labels: list[dict]):
         """Rebuild the class palette from a list of {"name","color"} dicts."""
@@ -409,21 +387,10 @@ class ControlPanel(QWidget):
             self._palette_layout.addWidget(btn)
 
     def set_cover_config(self, config: dict):
-        """Apply a saved cover configuration to the controls."""
-        self._npts_spin.setValue(int(config.get("n_points", 50)))
-        li = self._layout_combo.findData(config.get("layout", LAYOUT_STRATIFIED))
-        if li >= 0:
-            self._layout_combo.setCurrentIndex(li)
-        ai = self._aoi_combo.findData(config.get("aoi_mode", AOI_WHOLE))
-        if ai >= 0:
-            self._aoi_combo.setCurrentIndex(ai)
+        """Apply a batch cover configuration (enable, AOI mode, labels)."""
+        self.set_cover_enabled(bool(config.get("enabled", False)))
+        self.set_cover_aoi_mode(config.get("aoi_mode", AOI_WHOLE))
         self.set_cover_labels(config.get("labels", []))
-
-    def cover_settings(self) -> tuple[int, str, str]:
-        """Return (n_points, layout, aoi_mode) from the controls."""
-        return (self._npts_spin.value(),
-                self._layout_combo.currentData(),
-                self._aoi_combo.currentData())
 
     def selected_cover_label(self) -> str | None:
         btn = self._cover_label_group.checkedButton()

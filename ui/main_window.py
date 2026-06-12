@@ -28,11 +28,10 @@ from core.scale_detector import detect_scale_circle
 from core.coral_segmenter import CoralSegmenter
 from core.experiment_trainer import ExperimentTrainer
 from core.session_store import (
-    save_session, load_session, save_batch_settings,
-    save_cover_config, load_cover_config,
+    save_session, load_session, save_batch_settings, save_cover_config,
 )
 from core import cover as cover_engine
-from core.cover import DEFAULT_COVER_CONFIG, AOI_RECT, AOI_CIRCLE
+from core.cover import DEFAULT_COVER_CONFIG, AOI_CIRCLE
 from utils.csv_writer import CSVWriter, CoverCSVWriter
 from ui.image_canvas import TOOL_COVER
 
@@ -184,7 +183,6 @@ class MainWindow(QMainWindow):
         self.control_panel.all_dead_requested.connect(self._fill_all_dead)
         self.control_panel.all_alive_requested.connect(self._fill_all_alive)
         self.control_panel.cover_generate_requested.connect(self._generate_cover_points)
-        self.control_panel.cover_aoi_mode_changed.connect(self._on_cover_aoi_mode_changed)
         self.control_panel.cover_draw_aoi_requested.connect(self._begin_cover_aoi_draw)
         self.control_panel.cover_label_selected.connect(self._on_cover_label_selected)
         self.canvas.cover_changed.connect(self._on_cover_changed)
@@ -424,7 +422,7 @@ class MainWindow(QMainWindow):
         if not dlg.exec():
             return
 
-        paths, diameter_mm, output_dir, scale_type = dlg.get_result()
+        paths, diameter_mm, output_dir, scale_type, cover_config = dlg.get_result()
         if not paths:
             return
 
@@ -435,18 +433,17 @@ class MainWindow(QMainWindow):
         # Remember the chosen scale settings so a future reopen can pre-fill them
         save_batch_settings(self.output_dir, scale_type, diameter_mm)
 
-        # Cover configuration: restore saved or fall back to defaults, then
-        # apply it to the controls/canvas and open the cover CSV.
-        saved_cover = load_cover_config(self.output_dir)
-        self.cover_config = saved_cover or {
-            k: (list(v) if isinstance(v, list) else v)
-            for k, v in DEFAULT_COVER_CONFIG.items()
-        }
+        # Cover configuration comes from the batch dialog (enable, AOI, points,
+        # layout); persist it for next time and apply it to the UI.
+        self.cover_config = cover_config
         save_cover_config(self.output_dir, self.cover_config)
         self.control_panel.set_cover_config(self.cover_config)
         self.canvas.set_cover_labels(self.cover_config["labels"])
-        label_names = [l["name"] for l in self.cover_config["labels"]]
-        self.cover_csv = CoverCSVWriter(self.output_dir / "cover.csv", label_names)
+        if self.cover_config.get("enabled"):
+            label_names = [l["name"] for l in self.cover_config["labels"]]
+            self.cover_csv = CoverCSVWriter(self.output_dir / "cover.csv", label_names)
+        else:
+            self.cover_csv = None
 
         # Reset ML model for the new batch, then try to load a saved one
         self.trainer.reset()
@@ -774,10 +771,9 @@ class MainWindow(QMainWindow):
         state = self._current_state()
         if state is None:
             return
-        n, layout, aoi_mode = self.control_panel.cover_settings()
-        self.cover_config.update(n_points=n, layout=layout, aoi_mode=aoi_mode)
-        if self.output_dir:
-            save_cover_config(self.output_dir, self.cover_config)
+        n = int(self.cover_config.get("n_points", 50))
+        layout = self.cover_config.get("layout")
+        aoi_mode = self.cover_config.get("aoi_mode")
 
         aoi = cover_engine.compute_aoi(state, aoi_mode)
         if not aoi.any():
@@ -794,9 +790,6 @@ class MainWindow(QMainWindow):
         self._status.showMessage(
             f"Placed {len(state.cover_points)} cover points — pick a class, then click points."
         )
-
-    def _on_cover_aoi_mode_changed(self, mode: str):
-        self.cover_config["aoi_mode"] = mode
 
     def _begin_cover_aoi_draw(self):
         mode = self.cover_config.get("aoi_mode")

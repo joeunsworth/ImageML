@@ -4,11 +4,16 @@ from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QFileDialog, QListWidget, QDoubleSpinBox,
     QDialogButtonBox, QGroupBox, QMessageBox, QRadioButton, QButtonGroup,
+    QCheckBox, QComboBox, QSpinBox,
 )
 from PyQt6.QtCore import Qt
 
 from core.measurements import SCALE_RING, SCALE_LINE
-from core.session_store import load_batch_settings
+from core.session_store import load_batch_settings, load_cover_config
+from core.cover import (
+    AOI_WHOLE, AOI_RING_TO_CORAL, AOI_RECT, AOI_CIRCLE, AOI_DRAWN,
+    LAYOUT_RANDOM, LAYOUT_STRATIFIED, LAYOUT_GRID, DEFAULT_COVER_CONFIG,
+)
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"}
 
@@ -85,6 +90,38 @@ class BatchDialog(QDialog):
         self._scale_type_group.buttonClicked.connect(self._on_scale_type_changed)
         layout.addWidget(scale_group)
 
+        # --- Benthic cover ---
+        cover_group = QGroupBox("Benthic Cover")
+        cover_layout = QVBoxLayout(cover_group)
+
+        self._cover_enable = QCheckBox("Quantify benthic cover (point-count)")
+        self._cover_enable.toggled.connect(self._on_cover_enable_toggled)
+        cover_layout.addWidget(self._cover_enable)
+
+        cover_row = QHBoxLayout()
+        cover_row.addWidget(QLabel("Area:"))
+        self._cover_aoi = QComboBox()
+        self._cover_aoi.addItem("Whole image", AOI_WHOLE)
+        self._cover_aoi.addItem("Inside ring, outside coral", AOI_RING_TO_CORAL)
+        self._cover_aoi.addItem("Rectangle", AOI_RECT)
+        self._cover_aoi.addItem("Circle", AOI_CIRCLE)
+        cover_row.addWidget(self._cover_aoi)
+        cover_row.addWidget(QLabel("Points:"))
+        self._cover_npts = QSpinBox()
+        self._cover_npts.setRange(5, 1000)
+        self._cover_npts.setValue(DEFAULT_COVER_CONFIG["n_points"])
+        cover_row.addWidget(self._cover_npts)
+        cover_row.addWidget(QLabel("Layout:"))
+        self._cover_layout = QComboBox()
+        self._cover_layout.addItem("Stratified", LAYOUT_STRATIFIED)
+        self._cover_layout.addItem("Random", LAYOUT_RANDOM)
+        self._cover_layout.addItem("Grid", LAYOUT_GRID)
+        cover_row.addWidget(self._cover_layout)
+        cover_layout.addLayout(cover_row)
+
+        layout.addWidget(cover_group)
+        self._on_cover_enable_toggled(False)   # start disabled until enabled
+
         # --- Output folder ---
         out_group = QGroupBox("Output Folder")
         out_layout = QHBoxLayout(out_group)
@@ -110,6 +147,10 @@ class BatchDialog(QDialog):
             self._diam_label.setText("Known length of scale bar:")
         else:
             self._diam_label.setText("Inner diameter of scale ring:")
+
+    def _on_cover_enable_toggled(self, on: bool):
+        for w in (self._cover_aoi, self._cover_npts, self._cover_layout):
+            w.setEnabled(on)
 
     def _browse_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Image Folder")
@@ -140,28 +181,42 @@ class BatchDialog(QDialog):
             self._maybe_load_saved_settings()
 
     def _maybe_load_saved_settings(self):
-        """Pre-fill scale type and length from a previously-started batch."""
+        """Pre-fill scale and benthic-cover settings from a previously-started batch."""
         if not self._output_dir:
             return
+
+        resumed = False
+
         settings = load_batch_settings(self._output_dir)
-        if not settings:
-            self._resume_label.setVisible(False)
-            return
+        if settings:
+            resumed = True
+            if settings.get("scale_type") == SCALE_LINE:
+                self._line_radio.setChecked(True)
+            else:
+                self._ring_radio.setChecked(True)
+            self._on_scale_type_changed()
+            length = settings.get("scale_length_mm")
+            if length:
+                self._diam_spin.setValue(float(length))
 
-        if settings.get("scale_type") == SCALE_LINE:
-            self._line_radio.setChecked(True)
-        else:
-            self._ring_radio.setChecked(True)
-        self._on_scale_type_changed()
+        cover = load_cover_config(self._output_dir)
+        if cover:
+            resumed = True
+            self._cover_enable.setChecked(bool(cover.get("enabled", False)))
+            ai = self._cover_aoi.findData(cover.get("aoi_mode", AOI_WHOLE))
+            if ai >= 0:
+                self._cover_aoi.setCurrentIndex(ai)
+            self._cover_npts.setValue(int(cover.get("n_points", 50)))
+            li = self._cover_layout.findData(cover.get("layout", LAYOUT_STRATIFIED))
+            if li >= 0:
+                self._cover_layout.setCurrentIndex(li)
+            self._saved_cover = cover   # keep labels/extra fields for round-trip
 
-        length = settings.get("scale_length_mm")
-        if length:
-            self._diam_spin.setValue(float(length))
-
-        self._resume_label.setText(
-            "↩ Resuming a previous batch — scale settings loaded (edit if needed)."
-        )
-        self._resume_label.setVisible(True)
+        if resumed:
+            self._resume_label.setText(
+                "↩ Resuming a previous batch — settings loaded (edit if needed)."
+            )
+        self._resume_label.setVisible(resumed)
 
     def _on_accept(self):
         if not self._image_paths:
@@ -172,8 +227,19 @@ class BatchDialog(QDialog):
             return
         self.accept()
 
-    def get_result(self) -> tuple[list[Path], float, Path, str]:
-        """Returns (image_paths, length_mm, output_dir, scale_type)."""
+    def get_result(self) -> tuple[list[Path], float, Path, str, dict]:
+        """Returns (image_paths, length_mm, output_dir, scale_type, cover_config)."""
         out = self._output_dir or (Path(self._folder_edit.text()) / "output")
         scale_type = SCALE_LINE if self._line_radio.isChecked() else SCALE_RING
-        return self._image_paths, self._diam_spin.value(), out, scale_type
+
+        # Preserve any saved labels; the dialog only edits enable/AOI/N/layout
+        labels = getattr(self, "_saved_cover", {}).get("labels",
+                                                        DEFAULT_COVER_CONFIG["labels"])
+        cover_config = {
+            "enabled":  self._cover_enable.isChecked(),
+            "aoi_mode": self._cover_aoi.currentData(),
+            "n_points": self._cover_npts.value(),
+            "layout":   self._cover_layout.currentData(),
+            "labels":   labels,
+        }
+        return self._image_paths, self._diam_spin.value(), out, scale_type, cover_config

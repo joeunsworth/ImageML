@@ -981,17 +981,31 @@ class ImageCanvas(QGraphicsView):
         R = 6
         for p in self._cover_points:
             labeled = bool(p.get("label"))
-            color = self._color_for_label(p.get("label"))
-            item = QGraphicsEllipseItem(-R, -R, R * 2, R * 2)
-            item.setPos(p["x"], p["y"])
-            item.setZValue(30)
-            item.setFlag(QGraphicsEllipseItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
-            item.setBrush(QBrush(color) if labeled else QBrush(Qt.BrushStyle.NoBrush))
-            pen = QPen(QColor(0, 0, 0) if labeled else color, 2)
+            fill = self._color_for_label(p.get("label")) if labeled else QColor(255, 255, 255)
+
+            # White halo behind the dot — keeps it visible on dark backgrounds
+            halo = QGraphicsEllipseItem(-(R + 2), -(R + 2), (R + 2) * 2, (R + 2) * 2)
+            halo.setPos(p["x"], p["y"])
+            halo.setZValue(29)
+            halo.setFlag(QGraphicsEllipseItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+            halo.setBrush(QBrush(QColor(255, 255, 255)))
+            hpen = QPen(QColor(0, 0, 0), 1)
+            hpen.setCosmetic(True)
+            halo.setPen(hpen)
+            self._scene.addItem(halo)
+            self._cover_items.append(halo)
+
+            # Coloured dot with a dark border — keeps it visible on light backgrounds
+            dot = QGraphicsEllipseItem(-R, -R, R * 2, R * 2)
+            dot.setPos(p["x"], p["y"])
+            dot.setZValue(30)
+            dot.setFlag(QGraphicsEllipseItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+            dot.setBrush(QBrush(fill))
+            pen = QPen(QColor(20, 20, 20), 1.5)
             pen.setCosmetic(True)
-            item.setPen(pen)
-            self._scene.addItem(item)
-            self._cover_items.append(item)
+            dot.setPen(pen)
+            self._scene.addItem(dot)
+            self._cover_items.append(dot)
 
     def _redraw_aoi(self):
         if self._aoi_item is not None:
