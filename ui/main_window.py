@@ -93,6 +93,11 @@ class MainWindow(QMainWindow):
         self._sam_download_worker: SAMDownloadWorker | None = None
         self._sam_rerun_pending = False   # a new point arrived while SAM was running
 
+        # Strong references to every running QThread. A worker stays here until
+        # its `finished` signal fires, so it is never garbage-collected (and thus
+        # never destroyed by Qt) while still running — which would abort the app.
+        self._active_workers: set = set()
+
         # Undo stack — list of state snapshots for the current image
         self._undo_stack: list[dict] = []
         self._redo_stack: list[dict] = []
@@ -235,14 +240,14 @@ class MainWindow(QMainWindow):
 
         self._overlay_btn = QPushButton("Hide Overlay")
         self._overlay_btn.setCheckable(True)
-        self._overlay_btn.setFixedWidth(100)
+        self._overlay_btn.setMinimumWidth(110)
         self._overlay_btn.setToolTip("Show or hide the green/red tissue overlay")
         self._overlay_btn.toggled.connect(self._on_overlay_toggled)
         layout.addWidget(self._overlay_btn)
 
         self._autozoom_btn = QPushButton("Auto-zoom Scale")
         self._autozoom_btn.setCheckable(True)
-        self._autozoom_btn.setFixedWidth(120)
+        self._autozoom_btn.setMinimumWidth(140)
         self._autozoom_btn.setToolTip(
             "When on, the view zooms to fit the scale (with a 20% margin)\n"
             "each time you move a scale handle."
@@ -326,6 +331,7 @@ class MainWindow(QMainWindow):
         self._sam_download_worker = SAMDownloadWorker()
         self._sam_download_worker.progress.connect(self._on_download_progress)
         self._sam_download_worker.done.connect(self._on_download_done)
+        self._track_worker(self._sam_download_worker)
         self._sam_download_worker.start()
 
     def _on_download_progress(self, downloaded: int, total: int):
@@ -473,10 +479,19 @@ class MainWindow(QMainWindow):
 
         # Pre-compute SAM embeddings in background
         if self.segmenter and self.segmenter.ready:
+            # If a previous image's embedding is still computing (fast scrolling),
+            # stop listening to it so it can't post a stale "SAM ready" message.
+            # It stays referenced in _active_workers and is cleaned up on finish.
+            if self._sam_image_worker is not None:
+                try:
+                    self._sam_image_worker.done.disconnect(self._on_sam_image_ready)
+                except TypeError:
+                    pass
             image_rgb = cv2.cvtColor(state.image_bgr, cv2.COLOR_BGR2RGB)
             self._status.showMessage("Computing SAM embeddings for this image…")
             self._sam_image_worker = SAMImageWorker(self.segmenter, image_rgb)
             self._sam_image_worker.done.connect(self._on_sam_image_ready)
+            self._track_worker(self._sam_image_worker)
             self._sam_image_worker.start()
         else:
             self._status.showMessage(f"Image {self.current_index + 1}/{len(self.states)}: {state.image_path.name}")
@@ -553,6 +568,7 @@ class MainWindow(QMainWindow):
         self.control_panel.set_sam_running(True)
         self._sam_predict_worker = SAMPredictWorker(self.segmenter, points, labels)
         self._sam_predict_worker.result.connect(self._on_sam_result)
+        self._track_worker(self._sam_predict_worker)
         self._sam_predict_worker.start()
 
     def _on_sam_result(self, mask):
@@ -827,6 +843,7 @@ class MainWindow(QMainWindow):
             self._status.showMessage("Model updated with your correction.")
 
         self._retrain_worker.finished.connect(_on_done)
+        self._track_worker(self._retrain_worker)
         self._status.showMessage("Retraining model with correction…")
         self._retrain_worker.start()
 
@@ -893,6 +910,11 @@ class MainWindow(QMainWindow):
         if not self.states:
             return None
         return self.states[self.current_index]
+
+    def _track_worker(self, worker):
+        """Retain a strong reference to a running QThread until it finishes."""
+        self._active_workers.add(worker)
+        worker.finished.connect(lambda w=worker: self._active_workers.discard(w))
 
     # ------------------------------------------------------------------
     # Undo
@@ -1049,4 +1071,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._sync_canvas_to_state()
+        # Wait for any background threads to finish so Qt doesn't abort on a
+        # still-running QThread during interpreter shutdown.
+        for worker in list(self._active_workers):
+            if worker.isRunning():
+                worker.wait(5000)
         event.accept()
