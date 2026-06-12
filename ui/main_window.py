@@ -27,7 +27,7 @@ from core.measurements import (
 from core.scale_detector import detect_scale_circle
 from core.coral_segmenter import CoralSegmenter
 from core.experiment_trainer import ExperimentTrainer
-from core.session_store import save_session, load_session
+from core.session_store import save_session, load_session, save_batch_settings
 from utils.csv_writer import CSVWriter
 
 logger = logging.getLogger(__name__)
@@ -416,6 +416,9 @@ class MainWindow(QMainWindow):
         self.output_dir = output_dir
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.csv_writer = CSVWriter(self.output_dir / "measurements.csv")
+
+        # Remember the chosen scale settings so a future reopen can pre-fill them
+        save_batch_settings(self.output_dir, scale_type, diameter_mm)
 
         # Reset ML model for the new batch, then try to load a saved one
         self.trainer.reset()

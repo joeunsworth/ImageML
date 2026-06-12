@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt
 
 from core.measurements import SCALE_RING, SCALE_LINE
+from core.session_store import load_batch_settings
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"}
 
@@ -74,6 +75,13 @@ class BatchDialog(QDialog):
         len_row.addStretch()
         scale_layout.addLayout(len_row)
 
+        # Shown when a previously-started batch is detected
+        self._resume_label = QLabel()
+        self._resume_label.setStyleSheet("color: #4a9cca; font-size: 11px;")
+        self._resume_label.setWordWrap(True)
+        self._resume_label.setVisible(False)
+        scale_layout.addWidget(self._resume_label)
+
         self._scale_type_group.buttonClicked.connect(self._on_scale_type_changed)
         layout.addWidget(scale_group)
 
@@ -122,12 +130,38 @@ class BatchDialog(QDialog):
             default_out = folder / "output"
             self._out_edit.setText(str(default_out))
             self._output_dir = default_out
+        self._maybe_load_saved_settings()
 
     def _browse_output(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Output Folder")
         if folder:
             self._out_edit.setText(folder)
             self._output_dir = Path(folder)
+            self._maybe_load_saved_settings()
+
+    def _maybe_load_saved_settings(self):
+        """Pre-fill scale type and length from a previously-started batch."""
+        if not self._output_dir:
+            return
+        settings = load_batch_settings(self._output_dir)
+        if not settings:
+            self._resume_label.setVisible(False)
+            return
+
+        if settings.get("scale_type") == SCALE_LINE:
+            self._line_radio.setChecked(True)
+        else:
+            self._ring_radio.setChecked(True)
+        self._on_scale_type_changed()
+
+        length = settings.get("scale_length_mm")
+        if length:
+            self._diam_spin.setValue(float(length))
+
+        self._resume_label.setText(
+            "↩ Resuming a previous batch — scale settings loaded (edit if needed)."
+        )
+        self._resume_label.setVisible(True)
 
     def _on_accept(self):
         if not self._image_paths:

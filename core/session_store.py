@@ -17,7 +17,30 @@ import numpy as np
 from pathlib import Path
 
 
-SESSION_FILE = "imagek_session.npz"
+SESSION_FILE        = "imagek_session.npz"
+BATCH_SETTINGS_FILE = "imagek_batch.json"
+
+
+def save_batch_settings(output_dir: Path, scale_type: str, scale_length_mm: float):
+    """Persist batch-wide scale settings so a resumed batch can pre-fill them."""
+    data = {"scale_type": scale_type, "scale_length_mm": scale_length_mm}
+    try:
+        with open(output_dir / BATCH_SETTINGS_FILE, "w") as f:
+            json.dump(data, f, indent=2)
+    except OSError:
+        pass
+
+
+def load_batch_settings(output_dir: Path) -> dict | None:
+    """Return saved batch scale settings for *output_dir*, or None if absent."""
+    path = output_dir / BATCH_SETTINGS_FILE
+    if not path.exists():
+        return None
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
 
 
 def save_session(states, output_dir: Path):
@@ -36,6 +59,7 @@ def save_session(states, output_dir: Path):
             "scale_y1":        s.scale_y1,
             "scale_x2":        s.scale_x2,
             "scale_y2":        s.scale_y2,
+            "scale_diameter_mm": s.scale_diameter_mm,
             "notes":           s.notes,
             "approved":        s.approved,
             "is_labeled":      s.is_labeled,
@@ -83,6 +107,7 @@ def load_session(states, output_dir: Path) -> int:
         state.scale_y1        = entry.get("scale_y1", 0.0)
         state.scale_x2        = entry.get("scale_x2", 0.0)
         state.scale_y2        = entry.get("scale_y2", 0.0)
+        state.scale_diameter_mm = entry.get("scale_diameter_mm", state.scale_diameter_mm)
         state.notes           = entry["notes"]
         state.approved        = entry["approved"]
         state.is_labeled      = entry["is_labeled"]
