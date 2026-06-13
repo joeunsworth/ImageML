@@ -137,6 +137,7 @@ class MainWindow(QMainWindow):
         self.trainer = ExperimentTrainer()
         self._retrain_worker: QThread | None = None
         self.point_clf = PointClassifier()
+        self._cover_retrain_worker: QThread | None = None
 
         self._setup_ui()
         self._setup_menu()
@@ -949,6 +950,36 @@ class MainWindow(QMainWindow):
             f"Auto-classified {len(targets)} points — {flagged} flagged for review (orange)."
         )
 
+    def _retrain_cover_background(self):
+        """Silently retrain the point classifier on all confirmed cover points."""
+        if self._cover_retrain_worker and self._cover_retrain_worker.isRunning():
+            return   # a retrain is already in flight — skip
+        samples = [(s.image_bgr, [p for p in s.cover_points if p.get("label")])
+                   for s in self.states]
+        samples = [(img, pts) for img, pts in samples if pts]
+        if sum(len(pts) for _, pts in samples) < 2:
+            return
+
+        labels = [l["name"] for l in self.cover_config["labels"]]
+        # Train into a fresh classifier and swap it in on completion, so the
+        # live classifier is never mutated while it might be used to predict.
+        fresh = PointClassifier()
+        worker = _CoverTrainWorker(fresh, samples, labels)
+        self._cover_retrain_worker = worker
+        self._track_worker(worker)
+
+        def _done(ok: bool):
+            if ok:
+                self.point_clf = fresh
+                if self.output_dir:
+                    self.point_clf.save(self.output_dir / "imagek_pointclf.pth")
+                self.control_panel.set_cover_classifier_ready(True)
+                self._status.showMessage("Cover classifier updated with your corrections.")
+
+        worker.done.connect(_done)
+        self._status.showMessage("Updating cover classifier…")
+        worker.start()
+
     # ------------------------------------------------------------------
     # Approval & saving
     # ------------------------------------------------------------------
@@ -1011,6 +1042,10 @@ class MainWindow(QMainWindow):
         # into the model with a quick retrain on all labeled images.
         if was_auto and self.trainer.is_trained:
             self._retrain_background()
+
+        # Likewise fold confirmed cover points back into the point classifier.
+        if self.cover_config.get("enabled") and self.point_clf.is_trained:
+            self._retrain_cover_background()
 
         # Move to next image
         if self.current_index < len(self.states) - 1:
