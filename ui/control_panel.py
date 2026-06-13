@@ -32,6 +32,8 @@ class ControlPanel(QWidget):
     cover_generate_requested = pyqtSignal()
     cover_draw_aoi_requested = pyqtSignal()
     cover_label_selected = pyqtSignal(str)
+    cover_train_requested = pyqtSignal()
+    cover_autoclassify_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -337,6 +339,23 @@ class ControlPanel(QWidget):
         self._generate_btn.clicked.connect(self.cover_generate_requested.emit)
         layout.addWidget(self._generate_btn)
 
+        # Auto-classifier (CoralNet-style)
+        clf_row = QHBoxLayout()
+        self._cover_train_btn = QPushButton("Train classifier")
+        self._cover_train_btn.setToolTip(
+            "Train a point classifier on all your confirmed cover points"
+        )
+        self._cover_train_btn.clicked.connect(self.cover_train_requested.emit)
+        self._cover_autoclf_btn = QPushButton("Auto-classify")
+        self._cover_autoclf_btn.setToolTip(
+            "Predict labels for this image's points; uncertain ones are flagged orange"
+        )
+        self._cover_autoclf_btn.setEnabled(False)
+        self._cover_autoclf_btn.clicked.connect(self.cover_autoclassify_requested.emit)
+        clf_row.addWidget(self._cover_train_btn)
+        clf_row.addWidget(self._cover_autoclf_btn)
+        layout.addLayout(clf_row)
+
         layout.addWidget(QLabel("Click a class to label the\nhighlighted point (auto-advances):"))
         self._cover_palette = QWidget()
         self._palette_layout = QVBoxLayout(self._cover_palette)
@@ -394,6 +413,9 @@ class ControlPanel(QWidget):
     def selected_cover_label(self) -> str | None:
         btn = self._cover_label_group.checkedButton()
         return btn.text() if btn else None
+
+    def set_cover_classifier_ready(self, ready: bool):
+        self._cover_autoclf_btn.setEnabled(ready)
 
     def update_cover_summary(self, text: str):
         self._cover_summary.setText(text)

@@ -33,6 +33,9 @@ HANDLE_HIT_RADIUS = 24
 LOUPE_SIZE = 130   # on-screen size of the square loupe, in pixels
 LOUPE_MAG  = 5     # magnification factor (source region = LOUPE_SIZE / LOUPE_MAG)
 
+# Auto-classified cover points below this confidence are flagged for review
+LOW_CONF = 0.70
+
 # Keyboard shortcuts: key → tool constant
 _KEY_TOOLS = {
     Qt.Key.Key_W: TOOL_SAM_POS,
@@ -117,6 +120,8 @@ class ImageCanvas(QGraphicsView):
         self._cover_label_colors: dict = {}           # name -> "#rrggbb"
         self._cover_active_label: str | None = None
         self._cover_current: int = -1                  # point being classified (guided flow)
+        self._cover_review_order: list | None = None    # review queue (low-confidence first)
+        self._cover_review_ptr: int = 0
         self._cover_items: list = []                   # ring items per point
         self._cover_aoi: dict | None = None            # drawn AOI shape
         self._aoi_item = None                          # AOI overlay item
@@ -180,6 +185,7 @@ class ImageCanvas(QGraphicsView):
         # Cover items live in the scene, so scene.clear() removed them
         self._cover_items = []
         self._cover_current = -1
+        self._cover_review_order = None
         self._aoi_item = None
         self._aoi_draw_shape = None
         self._aoi_draw_start = None
@@ -954,7 +960,17 @@ class ImageCanvas(QGraphicsView):
     def set_cover_points(self, points: list[dict]):
         self._cover_points = [dict(p) for p in points]
         self._cover_current = -1
+        self._cover_review_order = None
         self._redraw_cover_points()
+
+    def begin_review(self, order: list[int]):
+        """Step through the given point indices in order (used for low-confidence review)."""
+        order = [i for i in order if 0 <= i < len(self._cover_points)]
+        if not order:
+            return
+        self._cover_review_order = order
+        self._cover_review_ptr = 0
+        self.focus_cover_point(order[0])
 
     def get_cover_points(self) -> list[dict]:
         return [dict(p) for p in self._cover_points]
@@ -975,15 +991,31 @@ class ImageCanvas(QGraphicsView):
         """Assign *label* to the focused point, then advance to the next one."""
         if not (0 <= self._cover_current < len(self._cover_points)):
             return
-        self._cover_points[self._cover_current]["label"] = label
+        p = self._cover_points[self._cover_current]
+        p["label"] = label
+        p["conf"] = 1.0   # user-confirmed → no longer flagged
         self.cover_changed.emit()
+
+        if self._cover_review_order is not None:
+            # Advancing through a review queue (low-confidence first)
+            self._cover_review_ptr += 1
+            if self._cover_review_ptr < len(self._cover_review_order):
+                self.focus_cover_point(self._cover_review_order[self._cover_review_ptr])
+            else:
+                self._cover_review_order = None
+                self._finish_cover_sequence()
+            return
+
         nxt = self._cover_current + 1
         if nxt < len(self._cover_points):
             self.focus_cover_point(nxt)
         else:
-            self._cover_current = -1
-            self._redraw_cover_points()
-            self.cover_focus_changed.emit(-1, len(self._cover_points))  # sequence done
+            self._finish_cover_sequence()
+
+    def _finish_cover_sequence(self):
+        self._cover_current = -1
+        self._redraw_cover_points()
+        self.cover_focus_changed.emit(-1, len(self._cover_points))
 
     def _zoom_to_cover_point(self, idx: int):
         p = self._cover_points[idx]
@@ -1034,9 +1066,14 @@ class ImageCanvas(QGraphicsView):
             _ring(R, QColor(0, 0, 0), 4, 29)      # black outline
             _ring(R, color, 2, 30)                # coloured ring
 
+            # Flag auto-classified points the model was unsure about
+            conf = p.get("conf")
+            if labeled and conf is not None and conf < LOW_CONF:
+                _ring(R + 3, QColor(255, 140, 0), 2, 31)   # orange = review me
+
             # Highlight the point currently being classified
             if i == self._cover_current:
-                _ring(R + 5, QColor(255, 230, 0), 2, 31)
+                _ring(R + 6, QColor(255, 230, 0), 2, 32)
 
     def _redraw_aoi(self):
         if self._aoi_item is not None:

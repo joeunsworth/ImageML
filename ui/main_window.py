@@ -32,6 +32,7 @@ from core.session_store import (
 )
 from core import cover as cover_engine
 from core.cover import DEFAULT_COVER_CONFIG, AOI_CIRCLE
+from core.point_classifier import PointClassifier, LOW_CONFIDENCE
 from utils.csv_writer import CSVWriter, CoverCSVWriter
 from ui.image_canvas import TOOL_COVER
 
@@ -81,6 +82,28 @@ class SAMDownloadWorker(QThread):
             self.done.emit(None)
 
 
+class _CoverTrainWorker(QThread):
+    progress = pyqtSignal(int, int)   # images featurised, total
+    done     = pyqtSignal(bool)       # training succeeded
+
+    def __init__(self, classifier, samples, labels):
+        super().__init__()
+        self._clf = classifier
+        self._samples = samples
+        self._labels = labels
+
+    def run(self):
+        try:
+            ok = self._clf.train(
+                self._samples, self._labels,
+                progress_cb=lambda d, t: self.progress.emit(d, t),
+            )
+        except Exception as exc:
+            logger.error("Cover classifier training failed: %s", exc)
+            ok = False
+        self.done.emit(bool(ok))
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -110,9 +133,10 @@ class MainWindow(QMainWindow):
         self._undo_stack: list[dict] = []
         self._redo_stack: list[dict] = []
 
-        # Per-experiment ML model
+        # Per-experiment ML models
         self.trainer = ExperimentTrainer()
         self._retrain_worker: QThread | None = None
+        self.point_clf = PointClassifier()
 
         self._setup_ui()
         self._setup_menu()
@@ -185,6 +209,8 @@ class MainWindow(QMainWindow):
         self.control_panel.cover_generate_requested.connect(self._generate_cover_points)
         self.control_panel.cover_draw_aoi_requested.connect(self._begin_cover_aoi_draw)
         self.control_panel.cover_label_selected.connect(self._on_cover_label_selected)
+        self.control_panel.cover_train_requested.connect(self._train_cover_classifier)
+        self.control_panel.cover_autoclassify_requested.connect(self._autoclassify_cover)
         self.canvas.cover_changed.connect(self._on_cover_changed)
         self.canvas.cover_aoi_changed.connect(self._on_cover_aoi_changed)
         self.canvas.cover_focus_changed.connect(self._on_cover_focus_changed)
@@ -445,6 +471,13 @@ class MainWindow(QMainWindow):
             self.cover_csv = CoverCSVWriter(self.output_dir / "cover.csv", label_names)
         else:
             self.cover_csv = None
+
+        # Point classifier: reset, then load a saved one for this batch if present
+        self.point_clf.reset()
+        clf_path = self.output_dir / "imagek_pointclf.pth"
+        if clf_path.exists():
+            self.point_clf.load(clf_path)
+        self.control_panel.set_cover_classifier_ready(self.point_clf.is_trained)
 
         # Reset ML model for the new batch, then try to load a saved one
         self.trainer.reset()
@@ -844,6 +877,77 @@ class MainWindow(QMainWindow):
         lines = [f"{classified}/{total} points classified"]
         lines += [f"• {name}: {pct:.0f}%" for pct, name in top]
         self.control_panel.update_cover_summary("\n".join(lines))
+
+    def _train_cover_classifier(self):
+        # Gather every image's confirmed (labelled) cover points as training data
+        samples = [(s.image_bgr, [p for p in s.cover_points if p.get("label")])
+                   for s in self.states]
+        samples = [(img, pts) for img, pts in samples if pts]
+        n_pts = sum(len(pts) for _, pts in samples)
+        if n_pts < 2:
+            QMessageBox.information(
+                self, "Not enough data",
+                "Classify some points on a few images first, then train.\n\n"
+                "Aim for at least a handful of points per class across images.",
+            )
+            return
+
+        labels = [l["name"] for l in self.cover_config["labels"]]
+        dlg = QProgressDialog("Training cover classifier…", None, 0, len(samples), self)
+        dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
+        dlg.setMinimumDuration(0)
+        dlg.setValue(0)
+
+        worker = _CoverTrainWorker(self.point_clf, samples, labels)
+        worker.progress.connect(lambda d, t: dlg.setValue(d))
+        self._track_worker(worker)
+
+        def _done(ok: bool):
+            dlg.close()
+            if ok:
+                if self.output_dir:
+                    self.point_clf.save(self.output_dir / "imagek_pointclf.pth")
+                self.control_panel.set_cover_classifier_ready(True)
+                self._status.showMessage(
+                    f"Cover classifier trained on {n_pts} points. Use Auto-classify on new images."
+                )
+            else:
+                QMessageBox.information(
+                    self, "Need ≥2 classes",
+                    "Training needs confirmed points from at least two different classes.",
+                )
+
+        worker.done.connect(_done)
+        worker.start()
+
+    def _autoclassify_cover(self):
+        state = self._current_state()
+        if state is None or not self.point_clf.is_trained:
+            return
+        targets = [p for p in state.cover_points if not p.get("label")]
+        if not targets:
+            self._status.showMessage("All points already have labels. Clear a point to re-predict.")
+            return
+
+        preds = self.point_clf.predict(state.image_bgr, targets)
+        for p, (label, conf) in zip(targets, preds):
+            p["label"] = label
+            p["conf"] = conf
+        self.canvas.set_cover_points(state.cover_points)
+        self._on_cover_changed()
+
+        # Review queue: lowest-confidence predictions first
+        order = sorted(
+            range(len(state.cover_points)),
+            key=lambda i: state.cover_points[i].get("conf", 1.0),
+        )
+        flagged = sum(1 for p in state.cover_points
+                      if p.get("conf") is not None and p["conf"] < LOW_CONFIDENCE)
+        self.canvas.set_tool(TOOL_COVER)
+        self.canvas.begin_review(order)
+        self._status.showMessage(
+            f"Auto-classified {len(targets)} points — {flagged} flagged for review (orange)."
+        )
 
     # ------------------------------------------------------------------
     # Approval & saving
