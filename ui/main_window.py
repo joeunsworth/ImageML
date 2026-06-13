@@ -138,6 +138,7 @@ class MainWindow(QMainWindow):
         self._retrain_worker: QThread | None = None
         self.point_clf = PointClassifier()
         self._cover_retrain_worker: QThread | None = None
+        self._cover_stale = False   # cover points out of date vs an edited coral mask
 
         self._setup_ui()
         self._setup_menu()
@@ -580,6 +581,7 @@ class MainWindow(QMainWindow):
             self.canvas.add_sam_point_visual(x, y, lbl)
 
         # Restore benthic-cover points + AOI
+        self._cover_stale = False
         self.canvas.set_cover_aoi(state.cover_aoi)
         self.canvas.set_cover_points(state.cover_points)
         self._update_cover_summary()
@@ -736,6 +738,18 @@ class MainWindow(QMainWindow):
             state.mask_dead = dead
             self._update_stats()
 
+            # If cover points were placed around the coral (ring-to-coral AOI),
+            # editing the mask makes them stale — warn until they're regenerated.
+            if (self.cover_config.get("enabled")
+                    and self.cover_config.get("aoi_mode") == AOI_RING_TO_CORAL
+                    and state.cover_points and not self._cover_stale):
+                self._cover_stale = True
+                self._status.showMessage(
+                    "⚠ Coral mask changed — regenerate cover points so they stay "
+                    "outside the new coral outline."
+                )
+                self._update_cover_summary()
+
     def _on_sam_point_added(self, x: int, y: int, label: int):
         self._push_undo()
         state = self._current_state()
@@ -840,6 +854,7 @@ class MainWindow(QMainWindow):
             return
 
         state.cover_points = cover_engine.generate_points(aoi, n, layout)
+        self._cover_stale = False
         self.canvas.set_cover_points(state.cover_points)
         self._update_cover_summary()
         if state.cover_points:
@@ -897,6 +912,8 @@ class MainWindow(QMainWindow):
         )[:4]
         lines = [f"{classified}/{total} points classified"]
         lines += [f"• {name}: {pct:.0f}%" for pct, name in top]
+        if self._cover_stale:
+            lines.append("⚠ Mask changed — regenerate points")
         self.control_panel.update_cover_summary("\n".join(lines))
 
     def _train_cover_classifier(self):
