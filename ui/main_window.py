@@ -31,7 +31,7 @@ from core.session_store import (
     save_session, load_session, save_batch_settings, save_cover_config,
 )
 from core import cover as cover_engine
-from core.cover import DEFAULT_COVER_CONFIG, AOI_CIRCLE
+from core.cover import DEFAULT_COVER_CONFIG, AOI_CIRCLE, AOI_RING_TO_CORAL
 from core.point_classifier import PointClassifier, LOW_CONFIDENCE
 from utils.csv_writer import CSVWriter, CoverCSVWriter
 from ui.image_canvas import TOOL_COVER
@@ -809,6 +809,26 @@ class MainWindow(QMainWindow):
         n = int(self.cover_config.get("n_points", 50))
         layout = self.cover_config.get("layout")
         aoi_mode = self.cover_config.get("aoi_mode")
+
+        # The "inside ring, outside coral" AOI depends on both the scale ring
+        # and the coral mask; without them, points would silently land on the
+        # coral (or the whole image). Require them before generating.
+        if aoi_mode == AOI_RING_TO_CORAL:
+            if state.scale_type != SCALE_RING or state.scale_radius <= 0:
+                QMessageBox.information(
+                    self, "Scale ring needed",
+                    "The “inside ring, outside coral” area needs a scale ring.\n"
+                    "Set the scale ring first, or choose a different area in batch settings.",
+                )
+                return
+            if state.mask_footprint is None or not state.mask_footprint.any():
+                QMessageBox.information(
+                    self, "Coral mask needed first",
+                    "This area is the band between the scale ring and the coral, so the "
+                    "coral mask must exist before points are placed.\n\n"
+                    "Draw the coral mask (Step 2) first, then generate cover points.",
+                )
+                return
 
         aoi = cover_engine.compute_aoi(state, aoi_mode)
         if not aoi.any():
