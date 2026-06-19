@@ -34,6 +34,7 @@ class ControlPanel(QWidget):
     cover_label_selected = pyqtSignal(str)
     cover_train_requested = pyqtSignal()
     cover_autoclassify_requested = pyqtSignal()
+    cover_zoom_changed = pyqtSignal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -339,6 +340,17 @@ class ControlPanel(QWidget):
         self._generate_btn.clicked.connect(self.cover_generate_requested.emit)
         layout.addWidget(self._generate_btn)
 
+        # How far to zoom in on each point while classifying
+        zoom_row = QHBoxLayout()
+        zoom_row.addWidget(QLabel("Classify zoom:"))
+        self._cover_zoom_slider = QSlider(Qt.Orientation.Horizontal)
+        self._cover_zoom_slider.setRange(1, 10)   # 1 = wide, 10 = very close
+        self._cover_zoom_slider.setValue(4)
+        self._cover_zoom_slider.setToolTip("How far to zoom in on each point during classification")
+        self._cover_zoom_slider.valueChanged.connect(self.cover_zoom_changed.emit)
+        zoom_row.addWidget(self._cover_zoom_slider)
+        layout.addLayout(zoom_row)
+
         # Auto-classifier (CoralNet-style)
         clf_row = QHBoxLayout()
         self._cover_train_btn = QPushButton("Train classifier")
@@ -356,7 +368,7 @@ class ControlPanel(QWidget):
         clf_row.addWidget(self._cover_autoclf_btn)
         layout.addLayout(clf_row)
 
-        layout.addWidget(QLabel("Click a class to label the\nhighlighted point (auto-advances):"))
+        layout.addWidget(QLabel("Click a class or press 1–9 to label\nthe highlighted point (auto-advances):"))
         self._cover_palette = QWidget()
         self._palette_layout = QVBoxLayout(self._cover_palette)
         self._palette_layout.setContentsMargins(0, 0, 0, 0)
@@ -375,7 +387,7 @@ class ControlPanel(QWidget):
         return self._cover_group
 
     def _on_cover_label_clicked(self, button):
-        self.cover_label_selected.emit(button.text())
+        self.cover_label_selected.emit(button.property("label_name"))
 
     def set_cover_enabled(self, enabled: bool):
         """Show or hide the whole benthic-cover group for this batch."""
@@ -392,8 +404,10 @@ class ControlPanel(QWidget):
         for btn in list(self._cover_label_group.buttons()):
             self._cover_label_group.removeButton(btn)
             btn.deleteLater()
-        for lbl in labels:
-            btn = QPushButton(lbl["name"])
+        for i, lbl in enumerate(labels):
+            prefix = f"{i + 1}  " if i < 9 else ""   # 1–9 are hotkeys
+            btn = QPushButton(prefix + lbl["name"])
+            btn.setProperty("label_name", lbl["name"])
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.setStyleSheet(
                 f"QPushButton {{ text-align:left; padding:4px 6px;"
@@ -405,9 +419,10 @@ class ControlPanel(QWidget):
             self._palette_layout.addWidget(btn)
 
     def set_cover_config(self, config: dict):
-        """Apply a batch cover configuration (enable, AOI mode, labels)."""
+        """Apply a batch cover configuration (enable, AOI mode, zoom, labels)."""
         self.set_cover_enabled(bool(config.get("enabled", False)))
         self.set_cover_aoi_mode(config.get("aoi_mode", AOI_WHOLE))
+        self._cover_zoom_slider.setValue(int(config.get("zoom_level", 4)))
         self.set_cover_labels(config.get("labels", []))
 
     def selected_cover_label(self) -> str | None:

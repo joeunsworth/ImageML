@@ -31,7 +31,9 @@ from core.session_store import (
     save_session, load_session, save_batch_settings, save_cover_config,
 )
 from core import cover as cover_engine
-from core.cover import DEFAULT_COVER_CONFIG, AOI_CIRCLE, AOI_RING_TO_CORAL
+from core.cover import (
+    DEFAULT_COVER_CONFIG, AOI_CIRCLE, AOI_RING_TO_CORAL, zoom_level_to_frac,
+)
 from core.point_classifier import PointClassifier, LOW_CONFIDENCE
 from utils.csv_writer import CSVWriter, CoverCSVWriter
 from ui.image_canvas import TOOL_COVER
@@ -213,6 +215,7 @@ class MainWindow(QMainWindow):
         self.control_panel.cover_label_selected.connect(self._on_cover_label_selected)
         self.control_panel.cover_train_requested.connect(self._train_cover_classifier)
         self.control_panel.cover_autoclassify_requested.connect(self._autoclassify_cover)
+        self.control_panel.cover_zoom_changed.connect(self._on_cover_zoom_changed)
         self.canvas.cover_changed.connect(self._on_cover_changed)
         self.canvas.cover_aoi_changed.connect(self._on_cover_aoi_changed)
         self.canvas.cover_focus_changed.connect(self._on_cover_focus_changed)
@@ -468,6 +471,9 @@ class MainWindow(QMainWindow):
         save_cover_config(self.output_dir, self.cover_config)
         self.control_panel.set_cover_config(self.cover_config)
         self.canvas.set_cover_labels(self.cover_config["labels"])
+        self.canvas.set_cover_zoom_frac(
+            zoom_level_to_frac(self.cover_config.get("zoom_level", 4))
+        )
         if self.cover_config.get("enabled"):
             label_names = [l["name"] for l in self.cover_config["labels"]]
             self.cover_csv = CoverCSVWriter(self.output_dir / "cover.csv", label_names)
@@ -870,6 +876,12 @@ class MainWindow(QMainWindow):
         shape = "circle" if mode == AOI_CIRCLE else "rect"
         self.canvas.begin_aoi_draw(shape)
         self._status.showMessage(f"Drag on the image to draw the {shape} area of interest.")
+
+    def _on_cover_zoom_changed(self, level: int):
+        self.cover_config["zoom_level"] = int(level)
+        self.canvas.set_cover_zoom_frac(zoom_level_to_frac(level))
+        if self.output_dir:
+            save_cover_config(self.output_dir, self.cover_config)
 
     def _on_cover_aoi_changed(self, shape):
         state = self._current_state()

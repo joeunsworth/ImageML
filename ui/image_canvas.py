@@ -118,10 +118,12 @@ class ImageCanvas(QGraphicsView):
         # Benthic cover point-count state
         self._cover_points: list[dict] = []          # {"x","y","label"}
         self._cover_label_colors: dict = {}           # name -> "#rrggbb"
+        self._cover_label_order: list[str] = []       # ordered names (for number hotkeys)
         self._cover_active_label: str | None = None
         self._cover_current: int = -1                  # point being classified (guided flow)
         self._cover_review_order: list | None = None    # review queue (low-confidence first)
         self._cover_review_ptr: int = 0
+        self._cover_zoom_frac: float = 0.06            # half-window as fraction of image (classify zoom)
         self._cover_items: list = []                   # ring items per point
         self._cover_aoi: dict | None = None            # drawn AOI shape
         self._aoi_item = None                          # AOI overlay item
@@ -580,6 +582,14 @@ class ImageCanvas(QGraphicsView):
             self.set_overlay_visible(False)
             self.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
         elif not event.isAutoRepeat():
+            # Number keys 1–9 classify the focused cover point as the Nth class
+            if (Qt.Key.Key_1 <= key <= Qt.Key.Key_9
+                    and 0 <= self._cover_current < len(self._cover_points)):
+                d = key - Qt.Key.Key_0
+                if d <= len(self._cover_label_order):
+                    self.classify_current(self._cover_label_order[d - 1])
+                    super().keyPressEvent(event)
+                    return
             if key in _KEY_TOOLS:
                 self.tool_requested.emit(_KEY_TOOLS[key])
             elif key == Qt.Key.Key_BracketLeft:
@@ -952,6 +962,7 @@ class ImageCanvas(QGraphicsView):
     def set_cover_labels(self, labels: list[dict]):
         """labels: list of {"name","color"} dicts."""
         self._cover_label_colors = {l["name"]: l["color"] for l in labels}
+        self._cover_label_order = [l["name"] for l in labels]
         self._redraw_cover_points()
 
     def set_cover_active_label(self, name: str | None):
@@ -1017,9 +1028,16 @@ class ImageCanvas(QGraphicsView):
         self._redraw_cover_points()
         self.cover_focus_changed.emit(-1, len(self._cover_points))
 
+    def set_cover_zoom_frac(self, frac: float):
+        """Set how far the view zooms in on each point during classification."""
+        self._cover_zoom_frac = max(0.01, frac)
+        # Re-apply immediately if a point is currently focused
+        if 0 <= self._cover_current < len(self._cover_points):
+            self._zoom_to_cover_point(self._cover_current)
+
     def _zoom_to_cover_point(self, idx: int):
         p = self._cover_points[idx]
-        half = max(60, int(min(self._img_w, self._img_h) * 0.06))
+        half = max(30, int(min(self._img_w, self._img_h) * self._cover_zoom_frac))
         rect = QRectF(p["x"] - half, p["y"] - half, half * 2, half * 2)
         self.fitInView(rect, Qt.AspectRatioMode.KeepAspectRatio)
         self._emit_zoom()

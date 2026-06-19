@@ -37,12 +37,22 @@ DEFAULT_LABELS = [
 ]
 
 DEFAULT_COVER_CONFIG = {
-    "enabled":   False,
-    "n_points":  50,
-    "layout":    LAYOUT_STRATIFIED,
-    "aoi_mode":  AOI_WHOLE,
-    "labels":    DEFAULT_LABELS,
+    "enabled":    False,
+    "n_points":   50,
+    "layout":     LAYOUT_STRATIFIED,
+    "aoi_mode":   AOI_WHOLE,
+    "zoom_level": 4,          # 1 (wide) … 10 (very close); see ZOOM_LEVEL_TO_FRAC
+    "labels":     DEFAULT_LABELS,
 }
+
+
+def zoom_level_to_frac(level: int) -> float:
+    """Map a classify-zoom level (1..10) to a half-window fraction of the image.
+
+    Higher level = more zoomed in. Level 4 → 0.06 (the original default).
+    """
+    level = max(1, min(10, int(level)))
+    return 0.24 / level
 
 
 def compute_aoi(state, mode: str) -> np.ndarray:
