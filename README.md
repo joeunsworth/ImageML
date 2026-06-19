@@ -1,68 +1,83 @@
-# ImageK — Coral Image Analyzer
+# ImageML — Coral Image Analyzer
 
-A desktop tool for measuring coral colony footprint and mortality from research photos.
+A desktop tool for measuring coral colony **footprint**, **tissue mortality**, and
+**benthic cover** from research photographs — with per-experiment machine
+learning that you train on your own corals so the app can do most of the work,
+leaving you to review and correct.
+
+It builds on a manual, scale-referenced measurement workflow and adds three
+ML-assisted layers: coral segmentation, mortality classification, and a
+CPCe/CoralNet-style benthic-cover point classifier.
 
 ---
 
 ## What it does
 
-1. **Scale ring detection** — automatically finds the scale ring in each photo (or inherits the previous image's ring). Drag the handles to adjust.
-2. **Coral mask (SAM)** — click one or two points on the coral to generate a segmentation mask using Meta's Segment Anything Model. Refine with brush tools.
-3. **Mortality classification** — auto-classifies white/bleached pixels within the mask using HSV thresholds. Paint corrections with the dead/alive brush tools.
-4. **Batch review** — thumbnail strip at the bottom lets you navigate, review, and approve all images in a batch. Results are saved to a single CSV.
+**Per-image measurement**
+1. **Scale reference** — auto-detects a circular scale ring (or use a straight
+   ruler/bar). The scale is inherited from the previous image and remembered per
+   batch. An optional auto-zoom frames the scale for precise placement, with a
+   magnifier loupe while dragging handles.
+2. **Coral footprint** — click a point or two and SAM (Segment Anything) outlines
+   the colony; refine with brush tools. Reports area, **Feret diameter**, and
+   **perimeter**.
+3. **Mortality** — auto-classifies bleached (white, low-texture) tissue within the
+   footprint; paint dead/alive corrections by hand.
+4. **Benthic cover** *(optional)* — scatter point-count points over an area of
+   interest (whole image, a drawn rectangle/circle, or the band inside the scale
+   ring and outside the coral) and classify each into your own editable class set.
+
+**Train-once, then auto-process**
+- **Coral segmentation model**: label a handful of images, then train a
+  lightweight U-Net (frozen MobileNetV2 encoder) to auto-fill masks for the rest
+  of the batch.
+- **Benthic-cover classifier**: confirm some points, then a logistic-regression
+  head on MobileNetV2 patch features auto-labels the rest; low-confidence points
+  are flagged and queued for review.
+- Both models **retrain automatically on your corrections** and are saved per
+  batch.
+
+**Batch review** — a thumbnail film strip tracks progress (manual / auto /
+approved). Every image is reviewed; results are written to CSV.
 
 ---
 
 ## Requirements
 
 - Python 3.9+
-- macOS (tested) / Linux / Windows
+- macOS (tested, incl. Apple-Silicon MPS), Linux, or Windows
 
 ---
 
 ## Installation
 
-### 1. Clone the repo
-
 ```bash
-git clone https://github.com/<your-username>/ImageK.git
-cd ImageK
-```
+git clone https://github.com/joeunsworth/ImageML.git
+cd ImageML
 
-### 2. Create a virtual environment (recommended)
-
-```bash
 python3 -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
-```
+source .venv/bin/activate            # Windows: .venv\Scripts\activate
 
-### 3. Install PyTorch (CPU build — smaller download)
-
-```bash
+# PyTorch (CPU build shown; see pytorch.org for CUDA/MPS wheels)
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-```
-
-### 4. Install remaining dependencies
-
-```bash
 pip install -r requirements.txt
 ```
 
-### 5. Download the SAM model weights
-
-The app will prompt you to download the weights automatically on first launch, or you can download them manually:
-
-- [sam_vit_b_01ec64.pth](https://dl.fbaipublicfiles.com/segment_anything/sam_vit_b_01ec64.pth) (~375 MB)
-
-Place the file in a `models/` folder inside the project directory.
+**SAM weights** (for coral segmentation) are downloaded on first launch when
+prompted, or manually:
+[sam_vit_b_01ec64.pth](https://dl.fbaipublicfiles.com/segment_anything/sam_vit_b_01ec64.pth)
+(~375 MB) → place in a `models/` folder. The brush tools work without SAM.
 
 ---
 
-## Running the app
+## Running
 
 ```bash
 python app.py
 ```
+
+Open a batch (folder of images), set the scale type/length, optionally enable
+benthic cover, choose an output folder, and start reviewing.
 
 ---
 
@@ -70,17 +85,17 @@ python app.py
 
 | Key | Action |
 |-----|--------|
-| `W` | SAM point — coral |
-| `A` | SAM point — background |
-| `S` | Brush — add to mask |
-| `D` | Brush — erase from mask |
-| `E` | Brush — paint dead |
-| `R` | Brush — paint alive |
-| `[` / `]` | Decrease / increase brush size |
+| `W` / `A` | SAM point — coral / background |
+| `S` / `D` | Brush — add / erase mask |
+| `E` / `R` | Brush — paint dead / alive |
+| `M` | Measure distance (ruler) |
+| `1`–`9` | Label highlighted cover point as the Nth class |
+| `[` / `]` | Brush size − / + |
+| `⌘`+scroll | Brush size |
 | `F` | Fit image to window |
 | `⌘ =` / `⌘ -` | Zoom in / out |
 | `Space` (hold) | Hide overlay / pan |
-| `⌘ Z` | Undo |
+| `⌘ Z` / `⌘ ⇧ Z` | Undo / redo |
 | `⌘ ←` / `⌘ →` | Previous / next image |
 | `⌘ ↵` | Approve & advance |
 
@@ -88,21 +103,28 @@ python app.py
 
 ## Output
 
-Approving an image writes a row to `results.csv` in the chosen output folder:
+Per batch, in the chosen output folder:
 
-| Column | Description |
-|--------|-------------|
-| `filename` | Source image filename |
-| `scale_diameter_mm` | Entered scale ring diameter |
-| `footprint_cm2` | Total colony footprint area |
-| `dead_cm2` | Dead/bleached tissue area |
-| `alive_cm2` | Live tissue area |
-| `mortality_pct` | Dead ÷ footprint × 100 |
-| `notes` | Free-text notes |
+- **`measurements.csv`** — one row per image: scale type & length, px/mm, coral
+  area, alive/dead area, % mortality, Feret diameter, perimeter, notes.
+- **`cover.csv`** *(if cover enabled)* — per-image point counts and percent cover
+  for each class.
+- **`*_annotated.jpg`** — annotated overlays.
+- **`imagek_*.{json,npz,pth}`** — saved settings, session state, and trained
+  models so a batch resumes exactly where you left off. (Git-ignored.)
 
 ---
 
 ## Acknowledgements
 
-- [Segment Anything Model (SAM)](https://github.com/facebookresearch/segment-anything) by Meta AI
-- [OpenCV](https://opencv.org/) for scale ring detection
+- [Segment Anything Model (SAM)](https://github.com/facebookresearch/segment-anything) — Meta AI
+- [MobileNetV2](https://pytorch.org/vision/stable/models.html) feature encoder — torchvision
+- Benthic point-count approach follows [CPCe](https://hcas.nova.edu/tools-resources/cpce.html)
+  and [CoralNet](https://github.com/coralnet/coralnet)
+- [OpenCV](https://opencv.org/), [PyQt6](https://www.riverbankcomputing.com/software/pyqt/)
+
+---
+
+## License
+
+[MIT](LICENSE)
