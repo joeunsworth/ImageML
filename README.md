@@ -115,6 +115,25 @@ Per batch, in the chosen output folder:
 
 ---
 
+## Validation against ImageJ
+
+We measured 30 coral photographs from a nursery study (*Montastraea cavernosa*,
+*Pseudodiploria clivosa* and *Acropora palmata*, 0.7 to 21.6 cm²) in ImageML,
+then traced them again by hand in ImageJ without seeing the ImageML values.
+
+| | Result |
+|---|---|
+| Mean difference | ImageJ 2.5% larger (95% CI 1.9 to 3.0%) |
+| 95% limits of agreement | −0.5% to +5.5% |
+| Largest single difference | 6.2% |
+| Photos where ImageJ read larger | 29 of 30 |
+
+ImageML reads slightly and consistently smaller than a hand trace, so the offset
+largely cancels out of growth measured as change in the same colony over time.
+The same person traced both sets, so this tests the software, not the observer.
+
+---
+
 ## Acknowledgements
 
 - [Segment Anything Model (SAM)](https://github.com/facebookresearch/segment-anything) — Meta AI
